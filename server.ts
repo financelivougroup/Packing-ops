@@ -1,0 +1,4329 @@
+// ============================================================================
+// [AWAL BAGIAN YANG DIGANTI DI server.ts]
+// Dukungan Pengaturan Baru ("Nama perangkat" Dropdown + (+), "Kelola peran & kunci akun" (+) + Detail & PIN,
+// serta Kolom Keenam "Perangkat" pada Tab "Data Packing"):
+// 1. TAB BARU "Daftar Perangkat" (3 Kolom: Nama Perangkat, Aktif ("Ya"/"Tidak"), Tanggal Ditambahkan):
+//    - Isi awal: "HP-Gudang-01 | Ya | [tanggal]".
+//    - Dapat diambil melalui GET /api/devices atau action=getDevices di /api/gas-webapp (serta ikut pada getDataPacking).
+//    - Penambahan perangkat (POST /api/admin/devices / action=adminAddDevice) dan penonaktifan perangkat
+//      (POST /api/admin/devices/deactivate / action=adminDeactivateDevice) WAJIB token Admin valid
+//      (verifyRequestToken(req, true)) dan tercatat di "Log Kejadian".
+// 2. KELOLA PERAN & KUNCI AKUN ((+) Tambah Anggota & Layar Detail Anggota + PIN):
+//    - POST /api/admin/packers/add (action=adminAddPacker): tambah anggota baru (validasi nama 2-30 karakter unik,
+//      PIN 6 digit tidak kembar semua & tidak berurutan naik/turun), disimpan sebagai teks (0 di depan terjaga),
+//      langsung aktif untuk login, dan tercatat di "Log Kejadian" ("Tambah anggota") TANPA menulis nilai PIN.
+//    - GET /api/admin/packer-roles (action=adminGetPackerRoles): mengembalikan daftar anggota TANPA field `pin`.
+//    - POST /api/admin/packer-pin (action=adminGetPackerPin): HANYA dikirim saat Admin membuka layar detail anggota,
+//      diverifikasi dengan token Admin valid (Packer/tanpa token ditolak 403 "Akses khusus admin"),
+//      dan mencatat "Lihat PIN" di "Log Kejadian" TANPA menulis nilai PIN.
+//    - POST /api/admin/packer-pin/update (action=adminUpdatePackerPin): ubah PIN 6 digit dengan validasi sama,
+//      langsung berlaku saat login berikutnya, dan mencatat "Ubah PIN" di "Log Kejadian" TANPA menulis nilai PIN.
+// 3. TAB "Data Packing" (6 Kolom: Nomor Order, Nomor Resi, Nama Packer, Tanggal Packing, Link Video, Perangkat):
+//    - Kolom keenam "Perangkat" terisi otomatis dengan perangkat yang terpilih di HP saat rekaman DIMULAI
+//      (kosong "" jika perangkat belum dipilih).
+// ============================================================================
+
+import express from 'express';
+import crypto from 'crypto';
+import fs from 'fs';
+import os from 'os';
+import { createServer as createViteServer } from 'vite';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import {
+  evaluatePickupScan,
+  buildInstantPickupRecord,
+  buildPickupVideoFileName,
+  extractNormalizedCodeTokens,
+  detectOrderSource,
+  type OrderSource,
+  type RecordingRecord,
+} from './src/utils/packingLogic.ts';
+import {
+  SHEET_TABS,
+  ALL_SYNCED_SHEET_TABS,
+  extractSpreadsheetId,
+  buildSpreadsheetUrl,
+  serializePackingRowsToSheetValues,
+  parsePackingRowsFromSheetValues,
+  serializePickupRowsToSheetValues,
+  parsePickupRowsFromSheetValues,
+  serializePackersToSheetValues,
+  parsePackersFromSheetValues,
+  serializeDevicesToSheetValues,
+  parseDevicesFromSheetValues,
+  serializePolaToSheetValues,
+  parsePolaFromSheetValues,
+  serializeOnboardingToSheetValues,
+  parseOnboardingFromSheetValues,
+  mergePackingRowsInitial,
+  mergePickupRowsInitial,
+  computeSyncFingerprint,
+  type GoogleSheetConnectionInfo,
+} from './src/utils/googleSheetsSync.ts';
+import {
+  parseAndValidateImageDataUrl,
+  sanitizePackingItem,
+  type PackingItemSpec,
+} from './src/utils/packingVerification.ts';
+import {
+  readShippingLabelWithGemini,
+  verifyPackedItemsWithGemini,
+} from './src/server/geminiPackingVerifier.ts';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+// [AWAL BAGIAN YANG DIGANTI DI server.ts: Struktur 8 Kolom Tab "Daftar Packer" (Kolom ke-8: "Foto Profil")]
+/**
+ * Struktur 8 Kolom Baku Tab "Daftar Packer":
+ * A Nama Packer | B PIN | C Peran | D Status | E Tanggal Ditambahkan | F Gagal Berturut | G Terkunci Sampai | H Foto Profil
+ * Kolom F dan G diisi otomatis oleh aplikasi. Kolom H berisi ID file foto profil di folder Google Drive "Foto Profil".
+ */
+interface ServerPackerEntry {
+  nama: string; // Kolom A: Nama Packer
+  pin: string; // Kolom B: PIN (6 digit angka - disimpan sebagai teks, TIDAK PERNAH dikirim di daftar anggota)
+  peran: string; // Kolom C: Peran ('Admin' | 'Packer' | '', kosong dianggap Packer)
+  status: 'Aktif' | 'Nonaktif'; // Kolom D: Status
+  tanggalDitambahkan: string; // Kolom E: Tanggal Ditambahkan (DD/MM/YYYY HH:mm)
+  gagalBerturut: number; // Kolom F: Gagal Berturut (otomatis)
+  terkunciSampai: string; // Kolom G: Terkunci Sampai (otomatis, DD/MM/YYYY HH:mm)
+  fotoProfilId: string; // Kolom H: Foto Profil (ID file di folder Google Drive "Foto Profil")
+  fotoProfilDataUrl: string; // Data URL JPEG 256x256 yang dimuat saat login
+  lockedUntilMs: number; // Timestamp ms internal untuk pengecekan cepat
+}
+
+const serverDaftarPacker: ServerPackerEntry[] = [
+  {
+    nama: 'Andi',
+    pin: '112233',
+    peran: 'Admin',
+    status: 'Aktif',
+    tanggalDitambahkan: '01/08/2025 08:00',
+    gagalBerturut: 0,
+    terkunciSampai: '',
+    fotoProfilId: '',
+    fotoProfilDataUrl: '',
+    lockedUntilMs: 0,
+  },
+  {
+    nama: 'Budi',
+    pin: '012345',
+    peran: 'Packer',
+    status: 'Aktif',
+    tanggalDitambahkan: '01/08/2025 08:00',
+    gagalBerturut: 0,
+    terkunciSampai: '',
+    fotoProfilId: '',
+    fotoProfilDataUrl: '',
+    lockedUntilMs: 0,
+  },
+  {
+    nama: 'Dewi',
+    pin: '223344',
+    peran: 'Admin',
+    status: 'Aktif',
+    tanggalDitambahkan: '03/08/2025 09:00',
+    gagalBerturut: 0,
+    terkunciSampai: '',
+    fotoProfilId: '',
+    fotoProfilDataUrl: '',
+    lockedUntilMs: 0,
+  },
+  {
+    nama: 'Rizky',
+    pin: '334455',
+    peran: 'Packer',
+    status: 'Aktif',
+    tanggalDitambahkan: '05/08/2025 10:00',
+    gagalBerturut: 0,
+    terkunciSampai: '',
+    fotoProfilId: '',
+    fotoProfilDataUrl: '',
+    lockedUntilMs: 0,
+  },
+  {
+    nama: 'Siti',
+    pin: '445566',
+    peran: '', // Kolom Peran kosong -> dianggap Packer
+    status: 'Aktif',
+    tanggalDitambahkan: '01/08/2025 08:00',
+    gagalBerturut: 0,
+    terkunciSampai: '',
+    fotoProfilId: '',
+    fotoProfilDataUrl: '',
+    lockedUntilMs: 0,
+  },
+  {
+    nama: 'Hendra',
+    pin: '998877',
+    peran: 'Packer',
+    status: 'Nonaktif',
+    tanggalDitambahkan: '15/07/2025 10:00',
+    gagalBerturut: 0,
+    terkunciSampai: '',
+    fotoProfilId: '',
+    fotoProfilDataUrl: '',
+    lockedUntilMs: 0,
+  },
+];
+// [AKHIR BAGIAN YANG DIGANTI DI server.ts: Struktur 8 Kolom Tab "Daftar Packer"]
+
+function normalizeRole(rawRole?: string): 'Admin' | 'Packer' {
+  return String(rawRole || '').trim().toLowerCase() === 'admin' ? 'Admin' : 'Packer';
+}
+
+/**
+ * Validasi Nama (Perangkat atau Anggota) di Server:
+ * - 2 sampai 30 karakter (setelah spasi depan/belakang dihapus)
+ * - Tidak boleh sama dengan nama yang sudah ada (tanpa membedakan huruf besar/kecil)
+ */
+function validateServerUniqueName(
+  rawName: unknown,
+  existingNames: string[],
+  entityLabel: 'perangkat' | 'anggota'
+): { valid: boolean; cleanedName: string; error?: string } {
+  const cleanedName = String(rawName ?? '').trim();
+  if (cleanedName.length < 2 || cleanedName.length > 30) {
+    return {
+      valid: false,
+      cleanedName,
+      error: `Nama ${entityLabel} harus terdiri dari 2 sampai 30 karakter.`,
+    };
+  }
+  const lower = cleanedName.toLowerCase();
+  const isDuplicate = existingNames.some(
+    (n) => String(n ?? '').trim().toLowerCase() === lower
+  );
+  if (isDuplicate) {
+    return {
+      valid: false,
+      cleanedName,
+      error: `Nama ${entityLabel} "${cleanedName}" sudah ada. Gunakan nama lain.`,
+    };
+  }
+  return { valid: true, cleanedName };
+}
+
+/**
+ * Validasi Kata Sandi (PIN 6 Digit) di Server:
+ * - Tepat 6 digit angka
+ * - Tidak boleh semua angka sama (misalnya 000000, 111111)
+ * - Tidak boleh berurutan naik atau turun (misalnya 123456, 654321, 012345)
+ */
+function validateServerPin6Digits(rawPin: unknown): {
+  valid: boolean;
+  cleanedPin: string;
+  error?: string;
+} {
+  const cleanedPin = String(rawPin ?? '').trim();
+  if (!/^\d{6}$/.test(cleanedPin)) {
+    return {
+      valid: false,
+      cleanedPin,
+      error: 'Kata sandi (PIN) harus tepat 6 digit angka.',
+    };
+  }
+  if (/^(\d)\1{5}$/.test(cleanedPin)) {
+    return {
+      valid: false,
+      cleanedPin,
+      error: 'PIN tidak boleh terdiri dari angka yang sama semua (misalnya 000000).',
+    };
+  }
+  let isAsc = true;
+  let isDesc = true;
+  for (let i = 1; i < cleanedPin.length; i++) {
+    const prev = Number(cleanedPin[i - 1]);
+    const curr = Number(cleanedPin[i]);
+    if (curr - prev !== 1) isAsc = false;
+    if (prev - curr !== 1) isDesc = false;
+  }
+  if (isAsc || isDesc) {
+    return {
+      valid: false,
+      cleanedPin,
+      error: 'PIN tidak boleh berurutan naik atau turun (misalnya 123456 atau 654321).',
+    };
+  }
+  return { valid: true, cleanedPin };
+}
+
+/**
+ * [BARU] Tab "Daftar Perangkat" (3 Kolom):
+ * Nama Perangkat | Aktif ("Ya" / "Tidak") | Tanggal Ditambahkan (DD/MM/YYYY)
+ * Isi awal: satu baris "HP-Gudang-01".
+ */
+interface ServerDaftarPerangkatRow {
+  namaPerangkat: string;
+  aktif: 'Ya' | 'Tidak';
+  tanggalDitambahkan: string;
+}
+
+const serverDaftarPerangkat: ServerDaftarPerangkatRow[] = [
+  {
+    namaPerangkat: 'HP-Gudang-01',
+    aktif: 'Ya',
+    tanggalDitambahkan: '01/08/2025',
+  },
+];
+
+/**
+ * Tab "Log Login" (5 Kolom):
+ * Tanggal | Jam | Nama Packer | Peran | Hasil (Berhasil / PIN salah / Terkunci)
+ */
+interface LoginLogEntry {
+  tanggal: string; // DD/MM/YYYY
+  jam: string; // HH:mm
+  namaPacker: string;
+  peran: 'Admin' | 'Packer';
+  hasil: 'Berhasil' | 'PIN salah' | 'Terkunci';
+}
+
+const serverLoginLogs: LoginLogEntry[] = [];
+
+/**
+ * Tab "Log Kejadian"
+ * Mencatat: Batal rekaman, Ubah peran, Tambah perangkat, Nonaktifkan perangkat,
+ * Tambah anggota, Lihat PIN, Ubah PIN, Aktifkan anggota, Nonaktifkan anggota (tanpa pernah menulis nilai PIN).
+ * (Jenis kejadian "Rekam ulang" tidak lagi dibuat; jenis kejadian "Batal rekaman" tetap ada).
+ */
+type ServerLogKejadianJenis =
+  | 'Batal rekaman'
+  | 'Ubah peran'
+  | 'Tambah perangkat'
+  | 'Nonaktifkan perangkat'
+  | 'Tambah anggota'
+  | 'Lihat PIN'
+  | 'Ubah PIN'
+  | 'Aktifkan anggota'
+  | 'Nonaktifkan anggota'
+  | 'Peringatan beda barang';
+
+interface ServerLogKejadianEntry {
+  id: string;
+  waktu: string; // DD/MM/YYYY HH:mm
+  namaPacker: string;
+  jenis: ServerLogKejadianJenis;
+  nomorOrder: string;
+  nomorResi: string;
+  keterangan: string;
+}
+
+const serverLogKejadian: ServerLogKejadianEntry[] = [
+  {
+    id: 'kej_seed_1',
+    waktu: '12/08/2025 09:30',
+    namaPacker: 'Budi',
+    jenis: 'Batal rekaman',
+    nomorOrder: '240812ABCDEF',
+    nomorResi: 'SPXID049281726',
+    keterangan: 'Durasi saat dibatalkan: 00:14',
+  },
+];
+
+function appendServerLogKejadian(
+  namaPacker: string,
+  jenis: ServerLogKejadianJenis,
+  nomorOrder: string,
+  nomorResi: string,
+  keterangan: string
+): ServerLogKejadianEntry {
+  const { waktuLogKejadian } = getWibDateAndTime();
+  const entry: ServerLogKejadianEntry = {
+    id: `kej_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    waktu: waktuLogKejadian,
+    namaPacker,
+    jenis,
+    nomorOrder: String(nomorOrder || '-').trim() || '-',
+    nomorResi: String(nomorResi || '-').trim() || '-',
+    keterangan: String(keterangan || '-').trim() || '-',
+  };
+  serverLogKejadian.unshift(entry);
+  return entry;
+}
+
+/**
+ * Tab "Pola Nomor" (6 Kolom):
+ * Jenis ("Order" / "Resi") | Nama Pola | Awalan | Panjang | Format (regex, opsional) | Aktif ("Ya" / "Tidak")
+ */
+interface ServerPolaNomorRow {
+  jenis: 'Order' | 'Resi';
+  namaPola: string;
+  awalan: string;
+  panjang: string;
+  format: string;
+  aktif: 'Ya' | 'Tidak';
+}
+
+const serverPolaNomorRows: ServerPolaNomorRow[] = [
+  {
+    jenis: 'Order',
+    namaPola: 'Order Shopee (Instant/Sameday & Pesanan Shopee)',
+    awalan: '',
+    panjang: '12-16',
+    format: '^\\d{6}(?=.*[A-Za-z])[A-Za-z0-9]{6,10}$',
+    aktif: 'Ya',
+  },
+  {
+    jenis: 'Order',
+    namaPola: 'TikTok Shop Order ID',
+    awalan: '5',
+    panjang: '18',
+    format: '^5\\d{17}$',
+    aktif: 'Ya',
+  },
+  {
+    jenis: 'Resi',
+    namaPola: 'Resi Shopee Xpress (SPX + Kode Negara)',
+    awalan: 'SPX',
+    panjang: '10-22',
+    format: '^SPX[A-Za-z]{2}\\d+[A-Za-z]?$',
+    aktif: 'Ya',
+  },
+  {
+    jenis: 'Resi',
+    namaPola: 'Resi J&T / Shopee / TikTok (JP, JT, JX)',
+    awalan: 'JP, JT, JX',
+    panjang: '10-18',
+    format: '^J[PTX]\\d+[A-Za-z]?$',
+    aktif: 'Ya',
+  },
+  {
+    jenis: 'Resi',
+    namaPola: 'Resi JNE (JNAP-)',
+    awalan: 'JNAP-',
+    panjang: '10-20',
+    format: '^JNAP-[A-Za-z0-9-]+$',
+    aktif: 'Ya',
+  },
+  {
+    jenis: 'Resi',
+    namaPola: 'Resi SiCepat (SCP-)',
+    awalan: 'SCP-',
+    panjang: '10-20',
+    format: '^SCP-[A-Za-z0-9-]+$',
+    aktif: 'Ya',
+  },
+  {
+    jenis: 'Resi',
+    namaPola: 'Resi AnterAja (ANTERAJA-)',
+    awalan: 'ANTERAJA-',
+    panjang: '12-22',
+    format: '^ANTERAJA-[A-Za-z0-9-]+$',
+    aktif: 'Ya',
+  },
+  {
+    jenis: 'Resi',
+    namaPola: 'Resi Kurir Instan / GoSend (GK-)',
+    awalan: 'GK-',
+    panjang: '10-18',
+    format: '^GK-[A-Za-z0-9-]+$',
+    aktif: 'Ya',
+  },
+  {
+    jenis: 'Resi',
+    namaPola: 'Resi Diawali Huruf Lain (Reguler)',
+    awalan: '',
+    panjang: '8-25',
+    format: '^[A-Za-z][A-Za-z0-9-]*\\d[A-Za-z0-9-]*$',
+    aktif: 'Ya',
+  },
+];
+
+function filterServerOrdersBySession(
+  rows: ServerDataPackingRow[],
+  session: ActiveServerSession
+): ServerDataPackingRow[] {
+  if (session.peran === 'Admin') {
+    return rows;
+  }
+  const packerLower = session.nama.trim().toLowerCase();
+  return rows.filter(
+    (r) => String(r.namaPacker || '').trim().toLowerCase() === packerLower
+  );
+}
+
+// [AWAL BAGIAN YANG DIGANTI DI server.ts: Tab Utama "Data Packing" 7 Kolom (dengan "Jam Packing" setelah "Tanggal Packing")]
+/**
+ * Tab Utama "Data Packing" (7 Kolom):
+ * Nomor Order | Nomor Resi | Nama Packer | Tanggal Packing | Jam Packing | Link Video | Perangkat
+ */
+interface ServerDataPackingRow {
+  nomorOrder: string;
+  nomorResi: string;
+  namaPacker: string;
+  tanggalPacking: string; // DD/MM/YYYY
+  jamPacking: string; // HH:mm (24 jam WIB saat scan mulai rekam; kosong "" untuk baris lama)
+  linkVideo: string;
+  perangkat: string;
+  sumber?: OrderSource;
+}
+
+const serverDataPackingRows: ServerDataPackingRow[] = [
+  {
+    nomorOrder: '240812ABCDEF',
+    nomorResi: 'SPXID049281726',
+    namaPacker: 'Budi',
+    tanggalPacking: '12/08/2025',
+    jamPacking: '09:15',
+    linkVideo: 'https://drive.google.com/file/d/1PackBuktiSampleVideo01/view',
+    perangkat: 'HP-Gudang-01',
+    sumber: 'Shopee',
+  },
+  {
+    nomorOrder: '240812GHIJKL',
+    nomorResi: 'JNAP-99283711',
+    namaPacker: 'Siti',
+    tanggalPacking: '12/08/2025',
+    jamPacking: '10:42',
+    linkVideo: 'https://drive.google.com/file/d/1PackBuktiSampleVideo02/view',
+    perangkat: 'HP-Gudang-01',
+    sumber: 'Lainnya',
+  },
+  {
+    nomorOrder: '587265943645882362',
+    nomorResi: 'JX5910284912',
+    namaPacker: 'Andi',
+    tanggalPacking: '13/08/2025',
+    jamPacking: '11:20',
+    linkVideo: 'https://drive.google.com/file/d/1PackBuktiSampleVideo03/view',
+    perangkat: 'HP-Gudang-01',
+    sumber: 'TikTok',
+  },
+  {
+    nomorOrder: '261126AN0XTT7G',
+    nomorResi: '',
+    namaPacker: 'Andi',
+    tanggalPacking: '14/08/2025',
+    jamPacking: '14:05',
+    linkVideo: 'https://drive.google.com/file/d/1PackBuktiSampleVideo04/view',
+    perangkat: 'HP-Gudang-01',
+    sumber: 'Shopee',
+  },
+];
+// [AKHIR BAGIAN YANG DIGANTI DI server.ts: Tab Utama "Data Packing" 7 Kolom]
+
+/**
+ * Tab "Pickup" (Penyerahan Paket — Jalur A Reguler Tanpa Video & Jalur B Instant Dengan Video):
+ */
+interface ServerPickupRecord {
+  id: string;
+  nomorResi: string;
+  nomorOrder: string;
+  waktuPickup: string; // DD/MM/YYYY HH:mm (WIB)
+  tanggalPickup: string; // DD/MM/YYYY (WIB)
+  jamPickup: string; // HH:mm (WIB)
+  timestampMs: number;
+  namaPetugas: string;
+  perangkat: string;
+  jenisPickup: 'Reguler' | 'Instant';
+  sumber?: OrderSource;
+  fileName?: string;
+  videoUrl?: string;
+  durasiDetik?: number;
+  durasiFormatted?: string;
+}
+
+const serverPickupRecords: ServerPickupRecord[] = [];
+const PICKUP_VIDEO_TMP_ROOT = path.join(os.tmpdir(), 'packbukti_pickup_videos');
+const PERSISTENT_DB_PATH = path.join(os.tmpdir(), 'packbukti_realtime_db_v1.json');
+
+// Akun yang sudah ada sebelumnya dianggap sudah menyelesaikan panduan awal
+const PRE_EXISTING_ONBOARDED_ACCOUNTS = [
+  'andi',
+  'budi',
+  'dewi',
+  'rizky',
+  'siti',
+  'hendra',
+];
+
+// Status onboarding pertama kali per username (key lowercase nama -> true jika sudah selesai/dilewati)
+const serverOnboardingCompleted: Record<string, boolean> = Object.fromEntries(
+  PRE_EXISTING_ONBOARDED_ACCOUNTS.map((name) => [name, true])
+);
+
+// Active server sessions (token -> { nama, peran, expiresAtMs }, max 12 hours)
+interface ActiveServerSession {
+  token: string;
+  nama: string;
+  peran: 'Admin' | 'Packer';
+  expiresAtMs: number;
+}
+
+const SESSION_DURATION_MS = 12 * 60 * 60 * 1000; // Maksimal 12 jam
+const serverSessionMap = new Map<string, ActiveServerSession>();
+
+// Konfigurasi koneksi Google Sheet realtime (token OAuth HANYA di memori, tidak pernah ditulis ke disk)
+interface ServerGoogleSheetConfig {
+  connected: boolean;
+  spreadsheetId: string;
+  spreadsheetTitle: string;
+  spreadsheetUrl: string;
+  connectedByEmail: string;
+  lastSyncedAt: string | null;
+  lastSyncDirection: 'push' | 'pull' | 'both' | null;
+  syncError: string | null;
+  tokenExpired: boolean;
+}
+
+const serverGoogleSheetConfig: ServerGoogleSheetConfig = {
+  connected: false,
+  spreadsheetId: '',
+  spreadsheetTitle: '',
+  spreadsheetUrl: '',
+  connectedByEmail: '',
+  lastSyncedAt: null,
+  lastSyncDirection: null,
+  syncError: null,
+  tokenExpired: false,
+};
+
+let activeGoogleAccessToken: string | null = null;
+let sheetPushDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+let sheetPollIntervalTimer: ReturnType<typeof setInterval> | null = null;
+let isSheetSyncInProgress = false;
+let lastSyncedFingerprint = '';
+
+function formatWibDateTimeShort(date: Date): string {
+  try {
+    const parts = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Asia/Jakarta',
+      day: '2-digit',
+      month: '2-digit',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    }).formatToParts(date);
+    const get = (t: string) => parts.find((p) => p.type === t)?.value || '00';
+    return `${get('day')}/${get('month')}/${get('year')} ${get('hour')}:${get('minute')}:${get('second')} WIB`;
+  } catch {
+    return date.toISOString();
+  }
+}
+
+function getPublicGoogleSheetConfig(): GoogleSheetConnectionInfo {
+  const hasActiveToken = Boolean(activeGoogleAccessToken);
+  return {
+    connected: serverGoogleSheetConfig.connected,
+    spreadsheetId: serverGoogleSheetConfig.spreadsheetId,
+    spreadsheetTitle: serverGoogleSheetConfig.spreadsheetTitle,
+    spreadsheetUrl: serverGoogleSheetConfig.spreadsheetUrl,
+    connectedByEmail: serverGoogleSheetConfig.connectedByEmail,
+    lastSyncedAt: serverGoogleSheetConfig.lastSyncedAt,
+    lastSyncDirection: serverGoogleSheetConfig.lastSyncDirection,
+    syncError: serverGoogleSheetConfig.syncError,
+    tokenExpired: serverGoogleSheetConfig.tokenExpired,
+    hasActiveToken,
+    realtimeActive: Boolean(
+      serverGoogleSheetConfig.connected &&
+        hasActiveToken &&
+        !serverGoogleSheetConfig.tokenExpired
+    ),
+    syncedTabs: [...ALL_SYNCED_SHEET_TABS],
+  };
+}
+
+function getCurrentServerFingerprint(): string {
+  return computeSyncFingerprint({
+    orders: serverDataPackingRows,
+    pickups: serverPickupRecords,
+    packers: serverDaftarPacker,
+    devices: serverDaftarPerangkat,
+    patterns: serverPolaNomorRows,
+    onboarding: serverOnboardingCompleted,
+  });
+}
+
+function stopGoogleSheetPoller(): void {
+  if (sheetPollIntervalTimer) {
+    clearInterval(sheetPollIntervalTimer);
+    sheetPollIntervalTimer = null;
+  }
+  if (sheetPushDebounceTimer) {
+    clearTimeout(sheetPushDebounceTimer);
+    sheetPushDebounceTimer = null;
+  }
+}
+
+function handleGoogleApiUnauthorized(): void {
+  activeGoogleAccessToken = null;
+  serverGoogleSheetConfig.tokenExpired = true;
+  serverGoogleSheetConfig.syncError =
+    'Sesi izin Google telah habis. Silakan masuk dengan Google kembali di Pengaturan › Google Sheet untuk melanjutkan sync realtime.';
+  stopGoogleSheetPoller();
+  broadcastRealtimeSync('google_sheet_status');
+}
+
+async function googleSheetsFetch(
+  apiPath: string,
+  accessToken: string,
+  init: RequestInit = {}
+): Promise<Response> {
+  const url = `https://sheets.googleapis.com/v4/${apiPath.replace(/^\/+/, '')}`;
+  const headers = new Headers(init.headers || {});
+  headers.set('Authorization', `Bearer ${accessToken}`);
+  if (init.body && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+  return fetch(url, { ...init, headers });
+}
+
+async function ensurePackBuktiSheetTabs(
+  spreadsheetId: string,
+  accessToken: string
+): Promise<{ title: string; existingTabs: Set<string> }> {
+  const metaRes = await googleSheetsFetch(
+    `spreadsheets/${encodeURIComponent(spreadsheetId)}?fields=properties.title,sheets.properties(sheetId,title)`,
+    accessToken
+  );
+  if (metaRes.status === 401) {
+    throw Object.assign(new Error('Sesi Google kedaluwarsa. Silakan masuk ulang.'), {
+      statusCode: 401,
+    });
+  }
+  if (!metaRes.ok) {
+    const errText = await metaRes.text().catch(() => '');
+    throw Object.assign(
+      new Error(
+        `Tidak dapat membuka Google Sheet (${metaRes.status}). Pastikan akun Google Anda memiliki izin edit pada sheet tersebut.${errText ? '' : ''}`
+      ),
+      { statusCode: metaRes.status }
+    );
+  }
+  const metaJson = (await metaRes.json()) as {
+    properties?: { title?: string };
+    sheets?: Array<{ properties?: { title?: string } }>;
+  };
+  const title = metaJson.properties?.title || 'Google Sheet PackBukti';
+  const existingTabs = new Set<string>(
+    (metaJson.sheets || [])
+      .map((s) => s.properties?.title || '')
+      .filter(Boolean)
+  );
+
+  const missingTabs = ALL_SYNCED_SHEET_TABS.filter((t) => !existingTabs.has(t));
+  if (missingTabs.length > 0) {
+    const addRes = await googleSheetsFetch(
+      `spreadsheets/${encodeURIComponent(spreadsheetId)}:batchUpdate`,
+      accessToken,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          requests: missingTabs.map((tabTitle) => ({
+            addSheet: {
+              properties: { title: tabTitle },
+            },
+          })),
+        }),
+      }
+    );
+    if (addRes.status === 401) {
+      throw Object.assign(new Error('Sesi Google kedaluwarsa. Silakan masuk ulang.'), {
+        statusCode: 401,
+      });
+    }
+    if (!addRes.ok) {
+      throw Object.assign(
+        new Error(`Gagal menambahkan tab PackBukti ke Google Sheet (${addRes.status}).`),
+        { statusCode: addRes.status }
+      );
+    }
+    for (const t of missingTabs) {
+      existingTabs.add(t);
+    }
+  }
+
+  return { title, existingTabs };
+}
+
+const SHEET_RANGES_FOR_SYNC = [
+  `'${SHEET_TABS.DATA_PACKING}'!A:G`,
+  `'${SHEET_TABS.DATA_PICKUP}'!A:I`,
+  `'${SHEET_TABS.DAFTAR_PACKER}'!A:H`,
+  `'${SHEET_TABS.DAFTAR_PERANGKAT}'!A:C`,
+  `'${SHEET_TABS.POLA_NOMOR}'!A:F`,
+  `'${SHEET_TABS.STATUS_PANDUAN}'!A:B`,
+] as const;
+
+async function pushAllTabsToGoogleSheet(
+  spreadsheetId: string,
+  accessToken: string
+): Promise<void> {
+  // Bersihkan area lama lalu tulis data terbaru dengan RAW agar 0 di depan & angka 18 digit tetap utuh
+  const clearRes = await googleSheetsFetch(
+    `spreadsheets/${encodeURIComponent(spreadsheetId)}/values:batchClear`,
+    accessToken,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        ranges: [...SHEET_RANGES_FOR_SYNC],
+      }),
+    }
+  );
+  if (clearRes.status === 401) {
+    handleGoogleApiUnauthorized();
+    throw Object.assign(new Error('Sesi Google kedaluwarsa.'), { statusCode: 401 });
+  }
+  if (!clearRes.ok) {
+    throw Object.assign(
+      new Error(`Gagal membersihkan range Google Sheet (${clearRes.status}).`),
+      { statusCode: clearRes.status }
+    );
+  }
+
+  const updateRes = await googleSheetsFetch(
+    `spreadsheets/${encodeURIComponent(spreadsheetId)}/values:batchUpdate`,
+    accessToken,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        valueInputOption: 'RAW',
+        data: [
+          {
+            range: `'${SHEET_TABS.DATA_PACKING}'!A1`,
+            values: serializePackingRowsToSheetValues(serverDataPackingRows),
+          },
+          {
+            range: `'${SHEET_TABS.DATA_PICKUP}'!A1`,
+            values: serializePickupRowsToSheetValues(serverPickupRecords),
+          },
+          {
+            range: `'${SHEET_TABS.DAFTAR_PACKER}'!A1`,
+            values: serializePackersToSheetValues(serverDaftarPacker),
+          },
+          {
+            range: `'${SHEET_TABS.DAFTAR_PERANGKAT}'!A1`,
+            values: serializeDevicesToSheetValues(serverDaftarPerangkat),
+          },
+          {
+            range: `'${SHEET_TABS.POLA_NOMOR}'!A1`,
+            values: serializePolaToSheetValues(serverPolaNomorRows),
+          },
+          {
+            range: `'${SHEET_TABS.STATUS_PANDUAN}'!A1`,
+            values: serializeOnboardingToSheetValues(serverOnboardingCompleted),
+          },
+        ],
+      }),
+    }
+  );
+  if (updateRes.status === 401) {
+    handleGoogleApiUnauthorized();
+    throw Object.assign(new Error('Sesi Google kedaluwarsa.'), { statusCode: 401 });
+  }
+  if (!updateRes.ok) {
+    throw Object.assign(
+      new Error(`Gagal menulis data ke Google Sheet (${updateRes.status}).`),
+      { statusCode: updateRes.status }
+    );
+  }
+
+  lastSyncedFingerprint = getCurrentServerFingerprint();
+  serverGoogleSheetConfig.lastSyncedAt = formatWibDateTimeShort(new Date());
+  serverGoogleSheetConfig.lastSyncDirection = 'push';
+  serverGoogleSheetConfig.syncError = null;
+  serverGoogleSheetConfig.tokenExpired = false;
+  persistDbToDisk();
+}
+
+async function pullAllTabsFromGoogleSheet(
+  spreadsheetId: string,
+  accessToken: string,
+  mode: 'initial_merge' | 'live_pull'
+): Promise<boolean> {
+  const query = SHEET_RANGES_FOR_SYNC.map(
+    (r) => `ranges=${encodeURIComponent(r)}`
+  ).join('&');
+  const res = await googleSheetsFetch(
+    `spreadsheets/${encodeURIComponent(spreadsheetId)}/values:batchGet?${query}`,
+    accessToken
+  );
+  if (res.status === 401) {
+    handleGoogleApiUnauthorized();
+    throw Object.assign(new Error('Sesi Google kedaluwarsa.'), { statusCode: 401 });
+  }
+  if (!res.ok) {
+    throw Object.assign(
+      new Error(`Gagal membaca Google Sheet (${res.status}).`),
+      { statusCode: res.status }
+    );
+  }
+  const data = (await res.json()) as {
+    valueRanges?: Array<{ range?: string; values?: unknown[][] }>;
+  };
+  const ranges = data.valueRanges || [];
+  const rawPacking = ranges[0]?.values;
+  const rawPickup = ranges[1]?.values;
+  const rawPackers = ranges[2]?.values;
+  const rawDevices = ranges[3]?.values;
+  const rawPatterns = ranges[4]?.values;
+  const rawOnboarding = ranges[5]?.values;
+
+  const beforeFp = getCurrentServerFingerprint();
+
+  const parsedPacking = parsePackingRowsFromSheetValues(rawPacking);
+  const parsedPickup = parsePickupRowsFromSheetValues(rawPickup);
+  const parsedPackers = parsePackersFromSheetValues(rawPackers, serverDaftarPacker);
+  const parsedDevices = parseDevicesFromSheetValues(rawDevices);
+  const parsedPatterns = parsePolaFromSheetValues(rawPatterns);
+  const parsedOnboarding = parseOnboardingFromSheetValues(rawOnboarding);
+
+  if (mode === 'initial_merge') {
+    const mergedPacking = mergePackingRowsInitial(
+      parsedPacking,
+      serverDataPackingRows
+    );
+    serverDataPackingRows.length = 0;
+    serverDataPackingRows.push(...mergedPacking);
+
+    const mergedPickup = mergePickupRowsInitial(parsedPickup, serverPickupRecords);
+    serverPickupRecords.length = 0;
+    serverPickupRecords.push(...mergedPickup);
+
+    if (parsedPackers.length > 0) {
+      const existingByLower = new Map(
+        parsedPackers.map((p) => [p.nama.trim().toLowerCase(), p])
+      );
+      for (const localPacker of serverDaftarPacker) {
+        const key = localPacker.nama.trim().toLowerCase();
+        if (!existingByLower.has(key)) {
+          parsedPackers.push(localPacker);
+        }
+      }
+      serverDaftarPacker.length = 0;
+      serverDaftarPacker.push(...parsedPackers);
+    }
+
+    if (parsedDevices.length > 0) {
+      const devSet = new Set(
+        parsedDevices.map((d) => d.namaPerangkat.trim().toLowerCase())
+      );
+      for (const d of serverDaftarPerangkat) {
+        if (!devSet.has(d.namaPerangkat.trim().toLowerCase())) {
+          parsedDevices.push(d);
+        }
+      }
+      serverDaftarPerangkat.length = 0;
+      serverDaftarPerangkat.push(...parsedDevices);
+    }
+
+    if (parsedPatterns.length > 0) {
+      serverPolaNomorRows.length = 0;
+      serverPolaNomorRows.push(...parsedPatterns);
+    }
+
+    for (const [k, v] of Object.entries(parsedOnboarding)) {
+      if (v) serverOnboardingCompleted[k.toLowerCase()] = true;
+    }
+    for (const existingName of PRE_EXISTING_ONBOARDED_ACCOUNTS) {
+      serverOnboardingCompleted[existingName] = true;
+    }
+  } else {
+    // Live pull: jika tab di Google Sheet memiliki baris header/data, terapkan perubahan dari Sheet
+    if (Array.isArray(rawPacking) && rawPacking.length >= 1) {
+      serverDataPackingRows.length = 0;
+      serverDataPackingRows.push(...parsedPacking);
+    }
+    if (Array.isArray(rawPickup) && rawPickup.length >= 1) {
+      serverPickupRecords.length = 0;
+      serverPickupRecords.push(...parsedPickup);
+    }
+    if (parsedPackers.length > 0) {
+      serverDaftarPacker.length = 0;
+      serverDaftarPacker.push(...parsedPackers);
+    }
+    if (parsedDevices.length > 0) {
+      serverDaftarPerangkat.length = 0;
+      serverDaftarPerangkat.push(...parsedDevices);
+    }
+    if (parsedPatterns.length > 0) {
+      serverPolaNomorRows.length = 0;
+      serverPolaNomorRows.push(...parsedPatterns);
+    }
+    if (Array.isArray(rawOnboarding) && rawOnboarding.length >= 1) {
+      for (const key of Object.keys(serverOnboardingCompleted)) {
+        delete serverOnboardingCompleted[key];
+      }
+      for (const [k, v] of Object.entries(parsedOnboarding)) {
+        if (v) serverOnboardingCompleted[k.toLowerCase()] = true;
+      }
+      for (const existingName of PRE_EXISTING_ONBOARDED_ACCOUNTS) {
+        serverOnboardingCompleted[existingName] = true;
+      }
+    }
+  }
+
+  const afterFp = getCurrentServerFingerprint();
+  lastSyncedFingerprint = afterFp;
+  serverGoogleSheetConfig.lastSyncedAt = formatWibDateTimeShort(new Date());
+  serverGoogleSheetConfig.lastSyncDirection =
+    mode === 'initial_merge' ? 'both' : 'pull';
+  serverGoogleSheetConfig.syncError = null;
+  serverGoogleSheetConfig.tokenExpired = false;
+  persistDbToDisk();
+
+  return beforeFp !== afterFp;
+}
+
+function schedulePushToGoogleSheet(): void {
+  if (
+    !serverGoogleSheetConfig.connected ||
+    !serverGoogleSheetConfig.spreadsheetId ||
+    !activeGoogleAccessToken ||
+    serverGoogleSheetConfig.tokenExpired
+  ) {
+    return;
+  }
+  if (sheetPushDebounceTimer) {
+    clearTimeout(sheetPushDebounceTimer);
+  }
+  sheetPushDebounceTimer = setTimeout(async () => {
+    sheetPushDebounceTimer = null;
+    if (
+      isSheetSyncInProgress ||
+      !serverGoogleSheetConfig.connected ||
+      !activeGoogleAccessToken
+    ) {
+      return;
+    }
+    const currentFp = getCurrentServerFingerprint();
+    if (currentFp === lastSyncedFingerprint) return;
+
+    isSheetSyncInProgress = true;
+    try {
+      await pushAllTabsToGoogleSheet(
+        serverGoogleSheetConfig.spreadsheetId,
+        activeGoogleAccessToken
+      );
+      broadcastRealtimeSync('google_sheet_status');
+    } catch (err) {
+      if ((err as { statusCode?: number })?.statusCode !== 401) {
+        serverGoogleSheetConfig.syncError =
+          err instanceof Error
+            ? err.message
+            : 'Gagal mengirim pembaruan ke Google Sheet.';
+        broadcastRealtimeSync('google_sheet_status');
+      }
+    } finally {
+      isSheetSyncInProgress = false;
+    }
+  }, 600);
+}
+
+function startGoogleSheetPoller(): void {
+  stopGoogleSheetPoller();
+  if (
+    !serverGoogleSheetConfig.connected ||
+    !serverGoogleSheetConfig.spreadsheetId ||
+    !activeGoogleAccessToken
+  ) {
+    return;
+  }
+  sheetPollIntervalTimer = setInterval(async () => {
+    if (
+      isSheetSyncInProgress ||
+      sheetPushDebounceTimer !== null ||
+      !serverGoogleSheetConfig.connected ||
+      !activeGoogleAccessToken
+    ) {
+      return;
+    }
+    isSheetSyncInProgress = true;
+    try {
+      const changed = await pullAllTabsFromGoogleSheet(
+        serverGoogleSheetConfig.spreadsheetId,
+        activeGoogleAccessToken,
+        'live_pull'
+      );
+      if (changed) {
+        broadcastRealtimeSync('google_sheet_pull');
+      }
+    } catch (err) {
+      if ((err as { statusCode?: number })?.statusCode !== 401) {
+        serverGoogleSheetConfig.syncError =
+          err instanceof Error
+            ? err.message
+            : 'Gagal menarik pembaruan dari Google Sheet.';
+      }
+    } finally {
+      isSheetSyncInProgress = false;
+    }
+  }, 5000);
+}
+
+function loadPersistedDb(): void {
+  try {
+    if (!fs.existsSync(PERSISTENT_DB_PATH)) return;
+    const raw = fs.readFileSync(PERSISTENT_DB_PATH, 'utf-8');
+    if (!raw.trim()) return;
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed.orders) && parsed.orders.length > 0) {
+      serverDataPackingRows.length = 0;
+      for (const r of parsed.orders) {
+        const nomorOrder = String(r.nomorOrder ?? '').trim();
+        const nomorResi = String(r.nomorResi ?? '').trim();
+        serverDataPackingRows.push({
+          nomorOrder,
+          nomorResi,
+          namaPacker: String(r.namaPacker ?? '').trim(),
+          tanggalPacking: String(r.tanggalPacking ?? '').trim(),
+          jamPacking: String(r.jamPacking ?? '').trim(),
+          linkVideo: String(r.linkVideo ?? '').trim(),
+          perangkat: String(r.perangkat ?? '').trim(),
+          sumber:
+            r.sumber === 'Shopee' || r.sumber === 'TikTok' || r.sumber === 'Lainnya'
+              ? r.sumber
+              : detectOrderSource(nomorOrder, nomorResi),
+        });
+      }
+    }
+    if (Array.isArray(parsed.pickups)) {
+      serverPickupRecords.length = 0;
+      for (const p of parsed.pickups) {
+        serverPickupRecords.push({
+          ...p,
+          sumber:
+            p.sumber === 'Shopee' || p.sumber === 'TikTok' || p.sumber === 'Lainnya'
+              ? p.sumber
+              : detectOrderSource(p.nomorOrder, p.nomorResi),
+        });
+      }
+    }
+    if (Array.isArray(parsed.devices) && parsed.devices.length > 0) {
+      serverDaftarPerangkat.length = 0;
+      serverDaftarPerangkat.push(...parsed.devices);
+    }
+    if (Array.isArray(parsed.packers) && parsed.packers.length > 0) {
+      serverDaftarPacker.length = 0;
+      serverDaftarPacker.push(...parsed.packers);
+    }
+    if (parsed.onboardingCompleted && typeof parsed.onboardingCompleted === 'object') {
+      for (const [k, v] of Object.entries(parsed.onboardingCompleted)) {
+        if (v) serverOnboardingCompleted[k.toLowerCase()] = true;
+      }
+    }
+    for (const existingName of PRE_EXISTING_ONBOARDED_ACCOUNTS) {
+      serverOnboardingCompleted[existingName] = true;
+    }
+    if (parsed.googleSheet && typeof parsed.googleSheet === 'object') {
+      const gs = parsed.googleSheet;
+      const validId = extractSpreadsheetId(String(gs.spreadsheetId || ''));
+      if (gs.connected && validId) {
+        serverGoogleSheetConfig.connected = true;
+        serverGoogleSheetConfig.spreadsheetId = validId;
+        serverGoogleSheetConfig.spreadsheetTitle = String(
+          gs.spreadsheetTitle || 'Google Sheet PackBukti'
+        );
+        serverGoogleSheetConfig.spreadsheetUrl = buildSpreadsheetUrl(validId);
+        serverGoogleSheetConfig.connectedByEmail = String(
+          gs.connectedByEmail || ''
+        );
+        serverGoogleSheetConfig.lastSyncedAt =
+          typeof gs.lastSyncedAt === 'string' ? gs.lastSyncedAt : null;
+        serverGoogleSheetConfig.tokenExpired = true; // Token tidak disimpan di disk; perlu masuk ulang saat restart server
+      }
+    }
+    if (Array.isArray(parsed.sessions)) {
+      const now = Date.now();
+      for (const s of parsed.sessions) {
+        if (s && typeof s.token === 'string' && typeof s.expiresAtMs === 'number' && s.expiresAtMs > now) {
+          serverSessionMap.set(s.token, {
+            token: s.token,
+            nama: String(s.nama ?? '').trim(),
+            peran: s.peran === 'Admin' ? 'Admin' : 'Packer',
+            expiresAtMs: s.expiresAtMs,
+          });
+        }
+      }
+    }
+  } catch {
+    // Gunakan data bawaan jika file belum ada atau rusak
+  }
+}
+
+function persistDbToDisk(): void {
+  try {
+    const now = Date.now();
+    const activeSessions = Array.from(serverSessionMap.values()).filter(
+      (s) => s.expiresAtMs > now
+    );
+    const payload = {
+      updatedAt: now,
+      orders: serverDataPackingRows,
+      pickups: serverPickupRecords,
+      devices: serverDaftarPerangkat,
+      packers: serverDaftarPacker,
+      onboardingCompleted: serverOnboardingCompleted,
+      googleSheet: {
+        connected: serverGoogleSheetConfig.connected,
+        spreadsheetId: serverGoogleSheetConfig.spreadsheetId,
+        spreadsheetTitle: serverGoogleSheetConfig.spreadsheetTitle,
+        spreadsheetUrl: serverGoogleSheetConfig.spreadsheetUrl,
+        connectedByEmail: serverGoogleSheetConfig.connectedByEmail,
+        lastSyncedAt: serverGoogleSheetConfig.lastSyncedAt,
+      },
+      sessions: activeSessions,
+    };
+    fs.writeFileSync(PERSISTENT_DB_PATH, JSON.stringify(payload), 'utf-8');
+  } catch {
+    // ignore disk errors
+  }
+}
+
+loadPersistedDb();
+
+// Daftar klien SSE realtime aktif untuk sinkronisasi otomatis lintas perangkat/tab
+interface RealtimeSseClient {
+  res: express.Response;
+  session: ActiveServerSession;
+}
+const realtimeSseClients = new Set<RealtimeSseClient>();
+
+function buildRealtimeSnapshotForSession(
+  session: ActiveServerSession,
+  reason: string
+) {
+  const visibleOrders = filterServerOrdersBySession(
+    serverDataPackingRows,
+    session
+  );
+  const activePackers = serverDaftarPacker
+    .filter((p) => p.status === 'Aktif')
+    .map((p) => p.nama)
+    .sort((a, b) => a.localeCompare(b, 'id'));
+  return {
+    type: 'sync',
+    reason,
+    timestampMs: Date.now(),
+    orders: visibleOrders,
+    pickups: serverPickupRecords,
+    devices: serverDaftarPerangkat,
+    packers: activePackers,
+    onboardingCompleted: Boolean(
+      serverOnboardingCompleted[session.nama.trim().toLowerCase()]
+    ),
+    googleSheet: getPublicGoogleSheetConfig(),
+  };
+}
+
+function broadcastRealtimeSync(reason: string): void {
+  persistDbToDisk();
+  if (
+    reason !== 'google_sheet_pull' &&
+    reason !== 'google_sheet_status' &&
+    reason !== 'init'
+  ) {
+    schedulePushToGoogleSheet();
+  }
+  for (const client of Array.from(realtimeSseClients)) {
+    try {
+      const payload = buildRealtimeSnapshotForSession(client.session, reason);
+      client.res.write(`event: sync\ndata: ${JSON.stringify(payload)}\n\n`);
+    } catch {
+      realtimeSseClients.delete(client);
+    }
+  }
+}
+
+// Simulated LockService mutex
+let writeLockPromise: Promise<void> = Promise.resolve();
+
+function withServerScriptLock<T>(fn: () => Promise<T> | T): Promise<T> {
+  const next = writeLockPromise.then(() => fn());
+  writeLockPromise = next.then(
+    () => undefined,
+    () => undefined
+  );
+  return next;
+}
+
+const MAX_PIN_ATTEMPTS = 5;
+const LOCK_DURATION_MS = 15 * 60 * 1000; // 15 menit sesuai A3
+
+function getWibDateAndTime(targetDate?: Date): {
+  tanggalYMD: string;
+  tanggalDDMMYYYY: string;
+  jamHHMM: string;
+  waktuLogKejadian: string;
+} {
+  const now = targetDate || new Date();
+  const fmt = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Jakarta',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  });
+  const parts = fmt.formatToParts(now);
+  const map: Record<string, string> = {};
+  for (const p of parts) {
+    map[p.type] = p.value;
+  }
+  const hour = map.hour === '24' ? '00' : map.hour;
+  const tanggalDDMMYYYY = `${map.day}/${map.month}/${map.year}`;
+  const jamHHMM = `${hour}:${map.minute}`;
+  return {
+    tanggalYMD: `${map.year}-${map.month}-${map.day}`,
+    tanggalDDMMYYYY,
+    jamHHMM,
+    waktuLogKejadian: `${tanggalDDMMYYYY} ${jamHHMM}`,
+  };
+}
+
+function recordLoginLog(
+  namaPacker: string,
+  peran: 'Admin' | 'Packer',
+  hasil: 'Berhasil' | 'PIN salah' | 'Terkunci'
+) {
+  const { tanggalDDMMYYYY, jamHHMM } = getWibDateAndTime();
+  serverLoginLogs.unshift({
+    tanggal: tanggalDDMMYYYY,
+    jam: jamHHMM,
+    namaPacker,
+    peran,
+    hasil,
+  });
+}
+
+function extractRequestToken(req: express.Request): string {
+  const explicitPackbuktiToken = req.headers['x-packbukti-token'];
+  if (typeof explicitPackbuktiToken === 'string' && explicitPackbuktiToken.trim()) {
+    return explicitPackbuktiToken.trim();
+  }
+  const authHeader = req.headers.authorization || '';
+  if (authHeader.startsWith('Bearer ')) {
+    return authHeader.slice(7).trim();
+  }
+  const headerToken = req.headers['x-session-token'];
+  if (typeof headerToken === 'string' && headerToken.trim()) {
+    return headerToken.trim();
+  }
+  if (typeof req.query.token === 'string' && req.query.token.trim()) {
+    return req.query.token.trim();
+  }
+  if (req.body && typeof req.body.token === 'string' && req.body.token.trim()) {
+    return req.body.token.trim();
+  }
+  return '';
+}
+
+function extractGoogleBearerToken(req: express.Request): string {
+  const authHeader = req.headers.authorization || '';
+  if (authHeader.startsWith('Bearer ')) {
+    return authHeader.slice(7).trim();
+  }
+  return '';
+}
+
+/**
+ * Verifikasi Token Sesi & Peran di Server:
+ * - Jika `requireAdmin === true`, hanya sesi dengan `peran === 'Admin'` yang diizinkan.
+ * - Jika tidak ada token atau token milik Packer, server menolak dengan HTTP 403 `{ status: 'forbidden', message: 'Akses khusus admin' }`.
+ */
+function verifyRequestToken(
+  req: express.Request,
+  requireAdmin: boolean
+):
+  | { valid: true; session: ActiveServerSession }
+  | { valid: false; status: number; body: { status: string; message: string } } {
+  const token = extractRequestToken(req);
+  if (!token) {
+    return {
+      valid: false,
+      status: 403,
+      body: {
+        status: 'forbidden',
+        message: requireAdmin ? 'Akses khusus admin' : 'Token sesi diperlukan. Silakan login.',
+      },
+    };
+  }
+
+  const session = serverSessionMap.get(token);
+  if (!session) {
+    return {
+      valid: false,
+      status: 403,
+      body: {
+        status: 'forbidden',
+        message: requireAdmin ? 'Akses khusus admin' : 'Sesi tidak valid atau sudah berakhir.',
+      },
+    };
+  }
+
+  if (session.expiresAtMs <= Date.now()) {
+    serverSessionMap.delete(token);
+    return {
+      valid: false,
+      status: 403,
+      body: {
+        status: 'forbidden',
+        message: 'Sesi telah berakhir (maksimal 12 jam). Silakan login ulang.',
+      },
+    };
+  }
+
+  if (requireAdmin && session.peran !== 'Admin') {
+    return {
+      valid: false,
+      status: 403,
+      body: {
+        status: 'forbidden',
+        message: 'Akses khusus admin',
+      },
+    };
+  }
+
+  return { valid: true, session };
+}
+
+function isExternalHttpUrl(url: string): boolean {
+  return /^https?:\/\//i.test(url) && !url.includes('localhost:3000/api/gas-webapp');
+}
+
+function cleanColumnNumber(raw: unknown): string {
+  const val = String(raw ?? '').trim();
+  return val === '-' ? '' : val;
+}
+
+function normalizeServerTimeHHMM(raw: unknown): string {
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed || trimmed === '-') return '';
+  const m = trimmed.match(/^(\d{1,2})[:.](\d{2})(?:[:.]\d{2})?$/);
+  if (!m) return '';
+  const hh = Number(m[1]);
+  const mm = Number(m[2]);
+  if (!Number.isFinite(hh) || !Number.isFinite(mm) || hh < 0 || hh > 23 || mm < 0 || mm > 59) {
+    return '';
+  }
+  return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+}
+
+function getSafePackerRolesList() {
+  const now = Date.now();
+  // KEAMANAN WAJIB: Field `pin` TIDAK PERNAH disertakan dalam daftar anggota
+  return serverDaftarPacker.map((p) => {
+    if (p.lockedUntilMs > 0 && p.lockedUntilMs <= now) {
+      p.gagalBerturut = 0;
+      p.terkunciSampai = '';
+      p.lockedUntilMs = 0;
+    }
+    return {
+      nama: p.nama,
+      peran: p.peran,
+      normalizedPeran: normalizeRole(p.peran),
+      status: p.status,
+      tanggalDitambahkan: p.tanggalDitambahkan,
+      gagalBerturut: p.gagalBerturut,
+      terkunciSampai: p.terkunciSampai,
+      isLocked: p.lockedUntilMs > now,
+    };
+  });
+}
+
+async function startServer() {
+  const app = express();
+  const PORT = 3000;
+
+  app.use(express.json({ limit: '50mb' }));
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ status: 'ok', service: 'PackBukti Backend Proxy' });
+  });
+
+  /**
+   * Endpoint bawaan untuk URL Google Apps Script tertanam (`/api/gas-webapp`)
+   */
+  app.get('/api/gas-webapp', (req, res) => {
+    const action = String(req.query.action || '').trim();
+    if (action === 'getPolaNomor') {
+      return res.json({
+        status: 'ok',
+        patterns: serverPolaNomorRows,
+        total: serverPolaNomorRows.length,
+      });
+    }
+    if (action === 'getDevices' || action === 'getDaftarPerangkat') {
+      const activeDevices = serverDaftarPerangkat
+        .filter((d) => d.aktif === 'Ya')
+        .map((d) => d.namaPerangkat);
+      return res.json({
+        status: 'ok',
+        devices: serverDaftarPerangkat,
+        activeDevices,
+      });
+    }
+    if (action === 'getDataPacking' || action === 'getOrders') {
+      const auth = verifyRequestToken(req, false);
+      if (!auth.valid) {
+        return res.status(auth.status).json(auth.body);
+      }
+      const visibleOrders = filterServerOrdersBySession(
+        serverDataPackingRows,
+        auth.session
+      );
+      return res.json({
+        status: 'ok',
+        role: auth.session.peran,
+        orders: visibleOrders,
+        total: visibleOrders.length,
+        patterns: serverPolaNomorRows,
+        devices: serverDaftarPerangkat,
+      });
+    }
+    if (action === 'exportDataPacking') {
+      const auth = verifyRequestToken(req, true); // WAJIB ADMIN
+      if (!auth.valid) {
+        return res.status(auth.status).json(auth.body);
+      }
+      return res.json({
+        status: 'ok',
+        orders: serverDataPackingRows,
+        total: serverDataPackingRows.length,
+      });
+    }
+    if (action === 'getLogKejadian' || action === 'exportLogKejadian') {
+      const auth = verifyRequestToken(req, true); // WAJIB ADMIN
+      if (!auth.valid) {
+        return res.status(auth.status).json(auth.body);
+      }
+      return res.json({
+        status: 'ok',
+        logs: serverLogKejadian,
+      });
+    }
+    if (action === 'adminGetPackerRoles') {
+      const auth = verifyRequestToken(req, true); // WAJIB ADMIN
+      if (!auth.valid) {
+        return res.status(auth.status).json(auth.body);
+      }
+      return res.json({
+        status: 'ok',
+        packers: getSafePackerRolesList(),
+      });
+    }
+    return res.json({
+      status: 'ok',
+      service: 'PackBukti Embedded Google Apps Script Web App',
+    });
+  });
+
+  app.post('/api/gas-webapp', (req, res) => {
+    const { action } = req.body || {};
+    if (action === 'testConnection') {
+      return res.json({
+        status: 'ok',
+        message:
+          'Koneksi ke Google Sheet (Tab Data Packing 6 Kolom, Daftar Perangkat 3 Kolom, Pola Nomor 6 Kolom, Daftar Packer 7 Kolom, Log Login 5 Kolom, Log Kejadian) & Google Drive berhasil!',
+      });
+    }
+    if (action === 'getPolaNomor') {
+      return res.json({
+        status: 'ok',
+        patterns: serverPolaNomorRows,
+        total: serverPolaNomorRows.length,
+      });
+    }
+    if (action === 'getDevices' || action === 'getDaftarPerangkat') {
+      const activeDevices = serverDaftarPerangkat
+        .filter((d) => d.aktif === 'Ya')
+        .map((d) => d.namaPerangkat);
+      return res.json({
+        status: 'ok',
+        devices: serverDaftarPerangkat,
+        activeDevices,
+      });
+    }
+    if (action === 'adminAddDevice') {
+      const auth = verifyRequestToken(req, true); // WAJIB ADMIN
+      if (!auth.valid) {
+        return res.status(auth.status).json(auth.body);
+      }
+      const existingNames = serverDaftarPerangkat.map((d) => d.namaPerangkat);
+      const nameCheck = validateServerUniqueName(
+        req.body?.namaPerangkat,
+        existingNames,
+        'perangkat'
+      );
+      if (!nameCheck.valid) {
+        return res.status(400).json({ status: 'error', message: nameCheck.error });
+      }
+      const { tanggalDDMMYYYY } = getWibDateAndTime();
+      const newDevice: ServerDaftarPerangkatRow = {
+        namaPerangkat: nameCheck.cleanedName,
+        aktif: 'Ya',
+        tanggalDitambahkan: tanggalDDMMYYYY,
+      };
+      serverDaftarPerangkat.push(newDevice);
+      const logEntry = appendServerLogKejadian(
+        auth.session.nama,
+        'Tambah perangkat',
+        '-',
+        '-',
+        `Perangkat "${newDevice.namaPerangkat}" ditambahkan oleh ${auth.session.nama}`
+      );
+      return res.json({
+        status: 'ok',
+        device: newDevice,
+        devices: serverDaftarPerangkat,
+        logEntry,
+        logKejadian: serverLogKejadian,
+        message: `Perangkat "${newDevice.namaPerangkat}" berhasil ditambahkan.`,
+      });
+    }
+    if (action === 'adminDeactivateDevice') {
+      const auth = verifyRequestToken(req, true); // WAJIB ADMIN
+      if (!auth.valid) {
+        return res.status(auth.status).json(auth.body);
+      }
+      const targetName = String(req.body?.namaPerangkat || '').trim();
+      const target = serverDaftarPerangkat.find(
+        (d) => d.namaPerangkat.toLowerCase() === targetName.toLowerCase()
+      );
+      if (!target) {
+        return res.status(404).json({ status: 'error', message: 'Perangkat tidak ditemukan.' });
+      }
+      target.aktif = 'Tidak';
+      const logEntry = appendServerLogKejadian(
+        auth.session.nama,
+        'Nonaktifkan perangkat',
+        '-',
+        '-',
+        `Perangkat "${target.namaPerangkat}" dinonaktifkan oleh ${auth.session.nama}`
+      );
+      return res.json({
+        status: 'ok',
+        devices: serverDaftarPerangkat,
+        logEntry,
+        logKejadian: serverLogKejadian,
+        message: `Perangkat "${target.namaPerangkat}" telah dinonaktifkan.`,
+      });
+    }
+    if (action === 'adminGetPackerRoles') {
+      const auth = verifyRequestToken(req, true); // WAJIB ADMIN
+      if (!auth.valid) {
+        return res.status(auth.status).json(auth.body);
+      }
+      return res.json({
+        status: 'ok',
+        packers: getSafePackerRolesList(),
+      });
+    }
+    if (action === 'adminAddPacker') {
+      const auth = verifyRequestToken(req, true); // WAJIB ADMIN
+      if (!auth.valid) {
+        return res.status(auth.status).json(auth.body);
+      }
+      const existingNames = serverDaftarPacker.map((p) => p.nama);
+      const nameCheck = validateServerUniqueName(req.body?.nama, existingNames, 'anggota');
+      if (!nameCheck.valid) {
+        return res.status(400).json({ status: 'error', message: nameCheck.error });
+      }
+      const pinCheck = validateServerPin6Digits(req.body?.pin);
+      if (!pinCheck.valid) {
+        return res.status(400).json({ status: 'error', message: pinCheck.error });
+      }
+      const roleNormalized = normalizeRole(req.body?.peran);
+      const { waktuLogKejadian } = getWibDateAndTime();
+      const newPacker: ServerPackerEntry = {
+        nama: nameCheck.cleanedName,
+        pin: pinCheck.cleanedPin, // Disimpan sebagai string (0 di depan tetap utuh)
+        peran: roleNormalized,
+        status: 'Aktif',
+        tanggalDitambahkan: waktuLogKejadian,
+        gagalBerturut: 0,
+        terkunciSampai: '',
+        fotoProfilId: '',
+        fotoProfilDataUrl: '',
+        lockedUntilMs: 0,
+      };
+      serverDaftarPacker.push(newPacker);
+      // Catat di Log Kejadian TANPA menulis nilai PIN
+      const logEntry = appendServerLogKejadian(
+        auth.session.nama,
+        'Tambah anggota',
+        '-',
+        '-',
+        `Anggota "${newPacker.nama}" (Peran: ${roleNormalized}, Status: Aktif) ditambahkan oleh ${auth.session.nama}`
+      );
+      return res.json({
+        status: 'ok',
+        packer: {
+          nama: newPacker.nama,
+          peran: newPacker.peran,
+          normalizedPeran: roleNormalized,
+          status: newPacker.status,
+          tanggalDitambahkan: newPacker.tanggalDitambahkan,
+          gagalBerturut: 0,
+          terkunciSampai: '',
+          isLocked: false,
+        },
+        packers: getSafePackerRolesList(),
+        logEntry,
+        logKejadian: serverLogKejadian,
+        message: `Anggota "${newPacker.nama}" berhasil ditambahkan dan langsung dapat login.`,
+      });
+    }
+    if (action === 'adminGetPackerPin') {
+      const auth = verifyRequestToken(req, true); // WAJIB ADMIN
+      if (!auth.valid) {
+        return res.status(auth.status).json(auth.body);
+      }
+      const targetName = String(req.body?.nama || '').trim();
+      const target = serverDaftarPacker.find(
+        (p) => p.nama.toLowerCase() === targetName.toLowerCase()
+      );
+      if (!target) {
+        return res.status(404).json({ status: 'error', message: 'Nama anggota tidak ditemukan.' });
+      }
+      // Catat "Lihat PIN" di Log Kejadian TANPA menulis nilai PIN
+      const logEntry = appendServerLogKejadian(
+        auth.session.nama,
+        'Lihat PIN',
+        '-',
+        '-',
+        `PIN anggota "${target.nama}" dilihat oleh admin ${auth.session.nama}`
+      );
+      return res.json({
+        status: 'ok',
+        nama: target.nama,
+        pin: target.pin,
+        logEntry,
+        logKejadian: serverLogKejadian,
+      });
+    }
+    if (action === 'adminUpdatePackerPin') {
+      const auth = verifyRequestToken(req, true); // WAJIB ADMIN
+      if (!auth.valid) {
+        return res.status(auth.status).json(auth.body);
+      }
+      const targetName = String(req.body?.nama || '').trim();
+      const target = serverDaftarPacker.find(
+        (p) => p.nama.toLowerCase() === targetName.toLowerCase()
+      );
+      if (!target) {
+        return res.status(404).json({ status: 'error', message: 'Nama anggota tidak ditemukan.' });
+      }
+      const pinCheck = validateServerPin6Digits(req.body?.newPin ?? req.body?.pin);
+      if (!pinCheck.valid) {
+        return res.status(400).json({ status: 'error', message: pinCheck.error });
+      }
+      target.pin = pinCheck.cleanedPin;
+      // Catat "Ubah PIN" di Log Kejadian TANPA menulis nilai PIN
+      const logEntry = appendServerLogKejadian(
+        auth.session.nama,
+        'Ubah PIN',
+        '-',
+        '-',
+        `PIN anggota "${target.nama}" diubah oleh admin ${auth.session.nama}`
+      );
+      return res.json({
+        status: 'ok',
+        nama: target.nama,
+        pin: target.pin,
+        logEntry,
+        logKejadian: serverLogKejadian,
+        message: `Kata sandi (PIN) untuk "${target.nama}" berhasil diperbarui.`,
+      });
+    }
+    if (action === 'getDataPacking' || action === 'getOrders') {
+      const auth = verifyRequestToken(req, false);
+      if (!auth.valid) {
+        return res.status(auth.status).json(auth.body);
+      }
+      const visibleOrders = filterServerOrdersBySession(
+        serverDataPackingRows,
+        auth.session
+      );
+      return res.json({
+        status: 'ok',
+        role: auth.session.peran,
+        orders: visibleOrders,
+        total: visibleOrders.length,
+        patterns: serverPolaNomorRows,
+        devices: serverDaftarPerangkat,
+      });
+    }
+    if (action === 'exportDataPacking') {
+      const auth = verifyRequestToken(req, true); // WAJIB ADMIN
+      if (!auth.valid) {
+        return res.status(auth.status).json(auth.body);
+      }
+      return res.json({
+        status: 'ok',
+        orders: serverDataPackingRows,
+        total: serverDataPackingRows.length,
+      });
+    }
+    if (action === 'getLogKejadian' || action === 'exportLogKejadian') {
+      const auth = verifyRequestToken(req, true); // WAJIB ADMIN
+      if (!auth.valid) {
+        return res.status(auth.status).json(auth.body);
+      }
+      return res.json({
+        status: 'ok',
+        logs: serverLogKejadian,
+      });
+    }
+    // [AWAL BAGIAN YANG DIGANTI DI server.ts: Action uploadProfilePhoto di /api/gas-webapp]
+    if (action === 'uploadProfilePhoto') {
+      const auth = verifyRequestToken(req, false);
+      if (!auth.valid) {
+        return res.status(auth.status).json(auth.body);
+      }
+      const rawImage = String(req.body?.imageDataUrl || req.body?.imageBase64 || '').trim();
+      if (!rawImage || !rawImage.startsWith('data:image/jpeg;base64,')) {
+        return res.status(400).json({
+          status: 'error',
+          message: 'Format foto profil harus JPEG 256x256.',
+        });
+      }
+      // Packer dan Admin hanya bisa mengubah foto profilnya sendiri (auth.session.nama)
+      const targetEntry = serverDaftarPacker.find(
+        (p) => p.nama.toLowerCase() === auth.session.nama.toLowerCase()
+      );
+      if (!targetEntry) {
+        return res.status(404).json({
+          status: 'error',
+          message: 'Akun tidak ditemukan di Daftar Packer.',
+        });
+      }
+      const newFileId = `foto_profil_${targetEntry.nama.toLowerCase().replace(/[^a-z0-9]/g, '_')}_${Date.now()}`;
+      targetEntry.fotoProfilId = newFileId;
+      targetEntry.fotoProfilDataUrl = rawImage;
+      // Perubahan foto profil TIDAK dicatat di Log Kejadian
+      return res.json({
+        status: 'ok',
+        nama: targetEntry.nama,
+        fotoProfilId: targetEntry.fotoProfilId,
+        fotoProfilDataUrl: targetEntry.fotoProfilDataUrl,
+        folderPath: 'Foto Profil',
+        message: 'Foto profil berhasil diperbarui.',
+      });
+    }
+    // [AKHIR BAGIAN YANG DIGANTI DI server.ts: Action uploadProfilePhoto di /api/gas-webapp]
+    return res.json({ status: 'ok' });
+  });
+
+  /**
+   * [BARU] Endpoint membaca & mengelola tab "Daftar Perangkat" (3 Kolom):
+   * - GET /api/devices: mengambil daftar perangkat (semua & yang aktif)
+   * - POST /api/admin/devices: menambah perangkat baru (WAJIB Admin, validasi nama 2-30 karakter unik, catat Log Kejadian)
+   * - POST /api/admin/devices/deactivate: menonaktifkan perangkat (WAJIB Admin, catat Log Kejadian)
+   */
+  app.get('/api/devices', async (req, res) => {
+    const scriptUrl =
+      typeof req.query.scriptUrl === 'string' ? req.query.scriptUrl.trim() : '';
+
+    if (scriptUrl && isExternalHttpUrl(scriptUrl)) {
+      try {
+        const url = new URL(scriptUrl);
+        url.searchParams.set('action', 'getDevices');
+        const response = await fetch(url.toString(), { method: 'GET' });
+        const text = await response.text();
+        const data = JSON.parse(text);
+        if (data && Array.isArray(data.devices)) {
+          return res.json({
+            status: 'ok',
+            devices: data.devices,
+            activeDevices: data.devices
+              .filter((d: ServerDaftarPerangkatRow) => d.aktif === 'Ya')
+              .map((d: ServerDaftarPerangkatRow) => d.namaPerangkat),
+          });
+        }
+      } catch {
+        // Fallback ke daftar perangkat server lokal
+      }
+    }
+
+    const activeDevices = serverDaftarPerangkat
+      .filter((d) => d.aktif === 'Ya')
+      .map((d) => d.namaPerangkat);
+
+    return res.json({
+      status: 'ok',
+      devices: serverDaftarPerangkat,
+      activeDevices,
+    });
+  });
+
+  app.post('/api/admin/devices', (req, res) => {
+    const auth = verifyRequestToken(req, true); // WAJIB ADMIN
+    if (!auth.valid) {
+      return res.status(auth.status).json(auth.body);
+    }
+
+    const existingNames = serverDaftarPerangkat.map((d) => d.namaPerangkat);
+    const nameCheck = validateServerUniqueName(
+      req.body?.namaPerangkat,
+      existingNames,
+      'perangkat'
+    );
+    if (!nameCheck.valid) {
+      return res.status(400).json({
+        status: 'error',
+        message: nameCheck.error,
+      });
+    }
+
+    const { tanggalDDMMYYYY } = getWibDateAndTime();
+    const newDevice: ServerDaftarPerangkatRow = {
+      namaPerangkat: nameCheck.cleanedName,
+      aktif: 'Ya',
+      tanggalDitambahkan: tanggalDDMMYYYY,
+    };
+    serverDaftarPerangkat.push(newDevice);
+
+    const logEntry = appendServerLogKejadian(
+      auth.session.nama,
+      'Tambah perangkat',
+      '-',
+      '-',
+      `Perangkat "${newDevice.namaPerangkat}" ditambahkan oleh ${auth.session.nama}`
+    );
+
+    broadcastRealtimeSync('device_added');
+
+    return res.json({
+      status: 'ok',
+      device: newDevice,
+      devices: serverDaftarPerangkat,
+      logEntry,
+      logKejadian: serverLogKejadian,
+      message: `Perangkat "${newDevice.namaPerangkat}" berhasil ditambahkan.`,
+    });
+  });
+
+  app.post('/api/admin/devices/deactivate', (req, res) => {
+    const auth = verifyRequestToken(req, true); // WAJIB ADMIN
+    if (!auth.valid) {
+      return res.status(auth.status).json(auth.body);
+    }
+
+    const targetName = String(req.body?.namaPerangkat || '').trim();
+    const target = serverDaftarPerangkat.find(
+      (d) => d.namaPerangkat.toLowerCase() === targetName.toLowerCase()
+    );
+    if (!target) {
+      return res.status(404).json({
+        status: 'error',
+        message: 'Perangkat tidak ditemukan.',
+      });
+    }
+
+    target.aktif = 'Tidak';
+
+    const logEntry = appendServerLogKejadian(
+      auth.session.nama,
+      'Nonaktifkan perangkat',
+      '-',
+      '-',
+      `Perangkat "${target.namaPerangkat}" dinonaktifkan oleh ${auth.session.nama}`
+    );
+
+    broadcastRealtimeSync('device_deactivated');
+
+    return res.json({
+      status: 'ok',
+      devices: serverDaftarPerangkat,
+      logEntry,
+      logKejadian: serverLogKejadian,
+      message: `Perangkat "${target.namaPerangkat}" telah dinonaktifkan.`,
+    });
+  });
+
+  /**
+   * Endpoint membaca & memperbarui tab "Pola Nomor" (6 Kolom):
+   */
+  app.get('/api/pola-nomor', async (req, res) => {
+    const scriptUrl =
+      typeof req.query.scriptUrl === 'string' ? req.query.scriptUrl.trim() : '';
+
+    if (scriptUrl && isExternalHttpUrl(scriptUrl)) {
+      try {
+        const url = new URL(scriptUrl);
+        url.searchParams.set('action', 'getPolaNomor');
+        const response = await fetch(url.toString(), { method: 'GET' });
+        const text = await response.text();
+        const data = JSON.parse(text);
+        if (data && Array.isArray(data.patterns)) {
+          return res.json({
+            status: 'ok',
+            patterns: data.patterns,
+            total: data.patterns.length,
+          });
+        }
+      } catch {
+        // Fallback ke daftar pola server lokal
+      }
+    }
+
+    return res.json({
+      status: 'ok',
+      patterns: serverPolaNomorRows,
+      total: serverPolaNomorRows.length,
+    });
+  });
+
+  app.post('/api/pola-nomor', (req, res) => {
+    const { action, pattern, patterns } = req.body || {};
+
+    if (action === 'append' && pattern && typeof pattern === 'object') {
+      const jenisRaw = String(pattern.jenis || 'Resi').trim().toLowerCase();
+      const jenis: 'Order' | 'Resi' =
+        jenisRaw === 'order' || jenisRaw === 'nomor order' ? 'Order' : 'Resi';
+      const aktifRaw = String(pattern.aktif || 'Ya').trim().toLowerCase();
+      const aktif: 'Ya' | 'Tidak' =
+        aktifRaw === 'tidak' || aktifRaw === 'no' ? 'Tidak' : 'Ya';
+
+      serverPolaNomorRows.push({
+        jenis,
+        namaPola: String(pattern.namaPola || '').trim(),
+        awalan: String(pattern.awalan || '').trim(),
+        panjang: String(pattern.panjang || '').trim(),
+        format: String(pattern.format || '').trim(),
+        aktif,
+      });
+    } else if (Array.isArray(patterns)) {
+      serverPolaNomorRows.length = 0;
+      for (const p of patterns) {
+        const jenisRaw = String(p.jenis || 'Resi').trim().toLowerCase();
+        const jenis: 'Order' | 'Resi' =
+          jenisRaw === 'order' || jenisRaw === 'nomor order' ? 'Order' : 'Resi';
+        const aktifRaw = String(p.aktif || 'Ya').trim().toLowerCase();
+        const aktif: 'Ya' | 'Tidak' =
+          aktifRaw === 'tidak' || aktifRaw === 'no' ? 'Tidak' : 'Ya';
+        serverPolaNomorRows.push({
+          jenis,
+          namaPola: String(p.namaPola || '').trim(),
+          awalan: String(p.awalan || '').trim(),
+          panjang: String(p.panjang || '').trim(),
+          format: String(p.format || '').trim(),
+          aktif,
+        });
+      }
+    }
+
+    return res.json({
+      status: 'ok',
+      patterns: serverPolaNomorRows,
+      total: serverPolaNomorRows.length,
+    });
+  });
+
+  /**
+   * Ambil daftar nama packer yang berstatus "Aktif" (diurutkan sesuai abjad).
+   * PIN TIDAK PERNAH dikirim ke browser pada layar login.
+   */
+  app.get('/api/packers', async (req, res) => {
+    const scriptUrl = typeof req.query.scriptUrl === 'string' ? req.query.scriptUrl.trim() : '';
+
+    if (scriptUrl && isExternalHttpUrl(scriptUrl)) {
+      try {
+        const response = await fetch(scriptUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify({ action: 'getPackers' }),
+        });
+        const text = await response.text();
+        const data = JSON.parse(text);
+        if (data && Array.isArray(data.packers)) {
+          return res.json({ status: 'ok', packers: data.packers });
+        }
+      } catch {
+        // Fallback ke daftar simulasi lokal
+      }
+    }
+
+    const activeNames = serverDaftarPacker
+      .filter((p) => p.status === 'Aktif')
+      .map((p) => p.nama)
+      .sort((a, b) => a.localeCompare(b, 'id'));
+
+    return res.json({
+      status: 'ok',
+      packers: activeNames,
+    });
+  });
+
+  /**
+   * Verifikasi PIN 6 digit di sisi server
+   */
+  app.post('/api/packer-login', async (req, res) => {
+    const { scriptUrl, nama, pin } = req.body || {};
+    const packerName = String(nama || '').trim();
+    const pinInput = String(pin || '').trim();
+
+    if (!packerName || !pinInput) {
+      return res.status(400).json({
+        status: 'error',
+        success: false,
+        message: 'Nama packer dan PIN 6 digit wajib diisi.',
+      });
+    }
+
+    if (scriptUrl && typeof scriptUrl === 'string' && isExternalHttpUrl(scriptUrl.trim())) {
+      try {
+        const response = await fetch(scriptUrl.trim(), {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify({
+            action: 'verifyPin',
+            nama: packerName,
+            pin: pinInput,
+          }),
+        });
+        const text = await response.text();
+        const data = JSON.parse(text);
+        if (data && data.success && data.token) {
+          const role = normalizeRole(data.peran);
+          serverSessionMap.set(data.token, {
+            token: data.token,
+            nama: data.nama || packerName,
+            peran: role,
+            expiresAtMs: data.expiresAt || Date.now() + SESSION_DURATION_MS,
+          });
+        }
+        return res.json(data);
+      } catch {
+        // Lanjutkan ke verifikasi server lokal jika URL tidak dapat dijangkau
+      }
+    }
+
+    const key = packerName.toLowerCase();
+    const now = Date.now();
+
+    const entry = serverDaftarPacker.find(
+      (p) => p.nama.toLowerCase() === key && p.status === 'Aktif'
+    );
+    const resolvedRole = normalizeRole(entry?.peran);
+
+    if (!entry) {
+      recordLoginLog(packerName, 'Packer', 'PIN salah');
+      return res.status(404).json({
+        status: 'error',
+        success: false,
+        message: 'Nama packer tidak ditemukan atau sudah dinonaktifkan.',
+      });
+    }
+
+    // Jika waktu kunci sudah lewat, reset otomatis
+    if (entry.lockedUntilMs > 0 && entry.lockedUntilMs <= now) {
+      entry.gagalBerturut = 0;
+      entry.terkunciSampai = '';
+      entry.lockedUntilMs = 0;
+    }
+
+    // Cek apakah akun masih dalam masa terkunci 15 menit
+    if (entry.lockedUntilMs > now) {
+      const remainingSeconds = Math.ceil((entry.lockedUntilMs - now) / 1000);
+      recordLoginLog(entry.nama, resolvedRole, 'Terkunci');
+      return res.status(429).json({
+        status: 'locked',
+        success: false,
+        lockedUntil: entry.lockedUntilMs,
+        terkunciSampai: entry.terkunciSampai,
+        remainingSeconds,
+        remainingAttempts: 0,
+        message: 'Akun terkunci sementara, coba lagi nanti atau hubungi admin',
+      });
+    }
+
+    // Cek kecocokan PIN
+    if (entry.pin === pinInput) {
+      entry.gagalBerturut = 0;
+      entry.terkunciSampai = '';
+      entry.lockedUntilMs = 0;
+
+      const token = `tok_${crypto.randomBytes(16).toString('hex')}`;
+      const expiresAtMs = now + SESSION_DURATION_MS;
+      serverSessionMap.set(token, {
+        token,
+        nama: entry.nama,
+        peran: resolvedRole,
+        expiresAtMs,
+      });
+      persistDbToDisk();
+
+      // [AWAL BAGIAN YANG DIGANTI DI server.ts: Muat Foto Profil Saat Login & Endpoint Ganti Foto Profil]
+      recordLoginLog(entry.nama, resolvedRole, 'Berhasil');
+      return res.json({
+        status: 'ok',
+        success: true,
+        nama: entry.nama,
+        peran: resolvedRole,
+        token,
+        expiresAt: expiresAtMs,
+        fotoProfilId: entry.fotoProfilId || '',
+        fotoProfilDataUrl: entry.fotoProfilDataUrl || '',
+        onboardingCompleted: Boolean(
+          serverOnboardingCompleted[entry.nama.trim().toLowerCase()]
+        ),
+        message: 'Login berhasil.',
+      });
+      // [AKHIR BAGIAN YANG DIGANTI DI server.ts: Muat Foto Profil Saat Login]
+    } else {
+      const nextFailed = (entry.gagalBerturut || 0) + 1;
+      entry.gagalBerturut = nextFailed;
+      const remainingAttempts = Math.max(0, MAX_PIN_ATTEMPTS - nextFailed);
+
+      if (nextFailed >= MAX_PIN_ATTEMPTS) {
+        const lockedUntilMs = now + LOCK_DURATION_MS;
+        const lockParts = getWibDateAndTime(new Date(lockedUntilMs));
+        entry.lockedUntilMs = lockedUntilMs;
+        entry.terkunciSampai = lockParts.waktuLogKejadian;
+
+        recordLoginLog(entry.nama, resolvedRole, 'Terkunci');
+        return res.status(429).json({
+          status: 'locked',
+          success: false,
+          lockedUntil: lockedUntilMs,
+          terkunciSampai: entry.terkunciSampai,
+          remainingSeconds: Math.ceil(LOCK_DURATION_MS / 1000),
+          remainingAttempts: 0,
+          message: 'Akun terkunci sementara, coba lagi nanti atau hubungi admin',
+        });
+      }
+
+      recordLoginLog(entry.nama, resolvedRole, 'PIN salah');
+      return res.status(401).json({
+        status: 'invalid_pin',
+        success: false,
+        remainingAttempts,
+        message: `PIN salah. Sisa percobaan: ${remainingAttempts} kali.`,
+      });
+    }
+  });
+
+  // [AWAL BAGIAN YANG DIGANTI DI server.ts: Endpoint POST /api/packer/profile-photo]
+  /**
+   * Ganti foto profil pengguna yang sedang login (Packer dan Admin hanya bisa mengubah fotonya sendiri).
+   * Foto disimpan di folder Google Drive "Foto Profil" (satu file per orang, foto baru menggantikan foto lama)
+   * dan ID file-nya dicatat di kolom baru ke-8 "Foto Profil" pada tab "Daftar Packer".
+   * Perubahan foto TIDAK dicatat di Log Kejadian.
+   */
+  app.post('/api/packer/profile-photo', async (req, res) => {
+    const auth = verifyRequestToken(req, false);
+    if (!auth.valid) {
+      return res.status(auth.status).json(auth.body);
+    }
+
+    const { scriptUrl, imageDataUrl, simulateFailure } = req.body || {};
+    if (simulateFailure) {
+      return res.status(500).json({
+        status: 'error',
+        message: 'Gagal mengunggah foto profil ke Google Drive. Silakan coba lagi.',
+      });
+    }
+
+    const rawImage = String(imageDataUrl || '').trim();
+    if (!rawImage || !rawImage.startsWith('data:image/jpeg;base64,')) {
+      return res.status(400).json({
+        status: 'error',
+        message: 'Format foto profil harus berupa JPEG 256x256 piksel.',
+      });
+    }
+
+    // Pastikan ukuran base64 sekitar 100 KB atau kurang (batas aman base64 ~180 KB)
+    const base64Part = rawImage.slice('data:image/jpeg;base64,'.length);
+    const approxBytes = Math.floor((base64Part.length * 3) / 4);
+    if (approxBytes > 150 * 1024) {
+      return res.status(400).json({
+        status: 'error',
+        message: 'Ukuran foto terlalu besar (maksimal sekitar 100 KB).',
+      });
+    }
+
+    // Pengguna hanya bisa mengubah fotonya sendiri (berdasarkan sesi login auth.session.nama)
+    const targetEntry = serverDaftarPacker.find(
+      (p) => p.nama.toLowerCase() === auth.session.nama.toLowerCase()
+    );
+    if (!targetEntry) {
+      return res.status(404).json({
+        status: 'error',
+        message: 'Akun tidak ditemukan di Daftar Packer.',
+      });
+    }
+
+    let remoteFileId = '';
+    if (scriptUrl && typeof scriptUrl === 'string' && isExternalHttpUrl(scriptUrl.trim())) {
+      try {
+        const response = await fetch(scriptUrl.trim(), {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify({
+            action: 'uploadProfilePhoto',
+            token: auth.session.token,
+            imageDataUrl: rawImage,
+          }),
+        });
+        const text = await response.text();
+        const data = JSON.parse(text);
+        if (data && data.status === 'ok' && data.fotoProfilId) {
+          remoteFileId = String(data.fotoProfilId).trim();
+        } else if (data && data.status === 'error') {
+          return res.status(502).json({
+            status: 'error',
+            message: data.message || 'Gagal menyimpan foto profil ke Google Drive.',
+          });
+        }
+      } catch {
+        // Fallback ke penyimpanan server lokal jika URL Apps Script eksternal gagal dijangkau
+      }
+    }
+
+    const newFileId =
+      remoteFileId ||
+      `foto_profil_${targetEntry.nama.toLowerCase().replace(/[^a-z0-9]/g, '_')}_${Date.now()}`;
+    // Satu file per orang: foto baru menggantikan foto lama di Kolom ke-8 ("Foto Profil")
+    targetEntry.fotoProfilId = newFileId;
+    targetEntry.fotoProfilDataUrl = rawImage;
+    persistDbToDisk();
+
+    // Perubahan foto TIDAK dicatat di Log Kejadian
+    return res.json({
+      status: 'ok',
+      nama: targetEntry.nama,
+      fotoProfilId: targetEntry.fotoProfilId,
+      fotoProfilDataUrl: targetEntry.fotoProfilDataUrl,
+      folderPath: 'Foto Profil',
+      message: 'Foto profil berhasil diperbarui.',
+    });
+  });
+  // [AKHIR BAGIAN YANG DIGANTI DI server.ts: Endpoint POST /api/packer/profile-photo]
+
+  /**
+   * Stream realtime SSE (Server-Sent Events) agar perubahan packing, pickup, perangkat, & packer
+   * langsung terkirim otomatis ke seluruh perangkat/tab tanpa muat ulang manual.
+   */
+  app.get('/api/realtime/events', (req, res) => {
+    const auth = verifyRequestToken(req, false);
+    if (!auth.valid) {
+      return res.status(auth.status).json(auth.body);
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    const client: RealtimeSseClient = { res, session: auth.session };
+    realtimeSseClients.add(client);
+
+    const initialPayload = buildRealtimeSnapshotForSession(
+      auth.session,
+      'init'
+    );
+    res.write(`event: sync\ndata: ${JSON.stringify(initialPayload)}\n\n`);
+
+    const heartbeat = setInterval(() => {
+      try {
+        res.write(`: heartbeat ${Date.now()}\n\n`);
+      } catch {
+        clearInterval(heartbeat);
+        realtimeSseClients.delete(client);
+      }
+    }, 20000);
+
+    req.on('close', () => {
+      clearInterval(heartbeat);
+      realtimeSseClients.delete(client);
+    });
+  });
+
+  /**
+   * Status & penanda selesai panduan onboarding pertama kali per username (tersimpan di database).
+   */
+  app.get('/api/onboarding/status', (req, res) => {
+    const auth = verifyRequestToken(req, false);
+    if (!auth.valid) {
+      return res.status(auth.status).json(auth.body);
+    }
+    const key = auth.session.nama.trim().toLowerCase();
+    return res.json({
+      status: 'ok',
+      nama: auth.session.nama,
+      onboardingCompleted: Boolean(serverOnboardingCompleted[key]),
+    });
+  });
+
+  app.post('/api/onboarding/complete', (req, res) => {
+    const auth = verifyRequestToken(req, false);
+    if (!auth.valid) {
+      return res.status(auth.status).json(auth.body);
+    }
+    const key = auth.session.nama.trim().toLowerCase();
+    serverOnboardingCompleted[key] = true;
+    broadcastRealtimeSync('onboarding_completed');
+    return res.json({
+      status: 'ok',
+      nama: auth.session.nama,
+      onboardingCompleted: true,
+    });
+  });
+
+  /**
+   * ==========================================================================
+   * INTEGRASI GOOGLE SHEETS LANGSUNG & SINKRONISASI REALTIME 2 ARAH
+   * Token OAuth Google diterima dari klien via Authorization: Bearer <token>,
+   * disimpan HANYA di memori (tidak pernah ditulis ke disk), dan digunakan
+   * hanya untuk endpoint resmi https://sheets.googleapis.com/v4/spreadsheets/...
+   * ==========================================================================
+   */
+  app.get('/api/sheets/config', (req, res) => {
+    const auth = verifyRequestToken(req, false);
+    if (!auth.valid) {
+      return res.status(auth.status).json(auth.body);
+    }
+    return res.json({
+      status: 'ok',
+      config: getPublicGoogleSheetConfig(),
+    });
+  });
+
+  app.post('/api/sheets/refresh-token', async (req, res) => {
+    const auth = verifyRequestToken(req, true); // Wajib Admin
+    if (!auth.valid) {
+      return res.status(auth.status).json(auth.body);
+    }
+    const googleToken = extractGoogleBearerToken(req);
+    if (!googleToken) {
+      return res.status(401).json({
+        status: 'error',
+        message: 'Token Google tidak ditemukan. Silakan masuk dengan Google.',
+      });
+    }
+    activeGoogleAccessToken = googleToken;
+    if (req.body?.email && typeof req.body.email === 'string') {
+      serverGoogleSheetConfig.connectedByEmail = req.body.email.trim();
+    }
+    serverGoogleSheetConfig.tokenExpired = false;
+    serverGoogleSheetConfig.syncError = null;
+
+    if (
+      serverGoogleSheetConfig.connected &&
+      serverGoogleSheetConfig.spreadsheetId
+    ) {
+      try {
+        await ensurePackBuktiSheetTabs(
+          serverGoogleSheetConfig.spreadsheetId,
+          googleToken
+        );
+        const changed = await pullAllTabsFromGoogleSheet(
+          serverGoogleSheetConfig.spreadsheetId,
+          googleToken,
+          'live_pull'
+        );
+        startGoogleSheetPoller();
+        broadcastRealtimeSync(changed ? 'google_sheet_pull' : 'google_sheet_status');
+      } catch (err) {
+        const status = (err as { statusCode?: number })?.statusCode || 500;
+        if (status === 401) {
+          handleGoogleApiUnauthorized();
+        }
+        return res.status(status).json({
+          status: 'error',
+          message:
+            err instanceof Error
+              ? err.message
+              : 'Gagal menyambung ulang Google Sheet.',
+          config: getPublicGoogleSheetConfig(),
+        });
+      }
+    }
+
+    return res.json({
+      status: 'ok',
+      config: getPublicGoogleSheetConfig(),
+    });
+  });
+
+  app.post('/api/sheets/create', async (req, res) => {
+    const auth = verifyRequestToken(req, true); // Wajib Admin
+    if (!auth.valid) {
+      return res.status(auth.status).json(auth.body);
+    }
+    const googleToken = extractGoogleBearerToken(req);
+    if (!googleToken) {
+      return res.status(401).json({
+        status: 'error',
+        message: 'Silakan masuk dengan Google terlebih dahulu.',
+      });
+    }
+    const requestedTitle =
+      typeof req.body?.title === 'string' && req.body.title.trim()
+        ? req.body.title.trim().slice(0, 100)
+        : 'PackBukti - Data Gudang';
+    const email =
+      typeof req.body?.email === 'string' ? req.body.email.trim() : '';
+
+    try {
+      const createRes = await googleSheetsFetch('spreadsheets', googleToken, {
+        method: 'POST',
+        body: JSON.stringify({
+          properties: {
+            title: requestedTitle,
+            locale: 'id_ID',
+            timeZone: 'Asia/Jakarta',
+          },
+          sheets: ALL_SYNCED_SHEET_TABS.map((tabTitle) => ({
+            properties: {
+              title: tabTitle,
+              gridProperties: { frozenRowCount: 1 },
+            },
+          })),
+        }),
+      });
+      if (createRes.status === 401) {
+        return res.status(401).json({
+          status: 'error',
+          message: 'Izin Google telah kedaluwarsa. Silakan masuk dengan Google lagi.',
+        });
+      }
+      if (!createRes.ok) {
+        return res.status(createRes.status).json({
+          status: 'error',
+          message: `Gagal membuat Google Sheet baru (${createRes.status}).`,
+        });
+      }
+      const created = (await createRes.json()) as {
+        spreadsheetId?: string;
+        properties?: { title?: string };
+      };
+      const spreadsheetId = extractSpreadsheetId(created.spreadsheetId || '');
+      if (!spreadsheetId) {
+        return res.status(502).json({
+          status: 'error',
+          message: 'Respons Google Sheets tidak mengembalikan ID spreadsheet yang valid.',
+        });
+      }
+
+      activeGoogleAccessToken = googleToken;
+      serverGoogleSheetConfig.connected = true;
+      serverGoogleSheetConfig.spreadsheetId = spreadsheetId;
+      serverGoogleSheetConfig.spreadsheetTitle =
+        created.properties?.title || requestedTitle;
+      serverGoogleSheetConfig.spreadsheetUrl = buildSpreadsheetUrl(spreadsheetId);
+      serverGoogleSheetConfig.connectedByEmail = email;
+      serverGoogleSheetConfig.tokenExpired = false;
+      serverGoogleSheetConfig.syncError = null;
+
+      await pushAllTabsToGoogleSheet(spreadsheetId, googleToken);
+      startGoogleSheetPoller();
+      broadcastRealtimeSync('google_sheet_status');
+
+      return res.json({
+        status: 'ok',
+        config: getPublicGoogleSheetConfig(),
+      });
+    } catch (err) {
+      const status = (err as { statusCode?: number })?.statusCode || 500;
+      return res.status(status).json({
+        status: 'error',
+        message:
+          err instanceof Error
+            ? err.message
+            : 'Gagal membuat dan menyinkronkan Google Sheet.',
+      });
+    }
+  });
+
+  app.post('/api/sheets/connect', async (req, res) => {
+    const auth = verifyRequestToken(req, true); // Wajib Admin
+    if (!auth.valid) {
+      return res.status(auth.status).json(auth.body);
+    }
+    const googleToken = extractGoogleBearerToken(req);
+    if (!googleToken) {
+      return res.status(401).json({
+        status: 'error',
+        message: 'Silakan masuk dengan Google terlebih dahulu.',
+      });
+    }
+    const spreadsheetId = extractSpreadsheetId(
+      String(req.body?.spreadsheetId || req.body?.url || '')
+    );
+    if (!spreadsheetId) {
+      return res.status(400).json({
+        status: 'error',
+        message: 'Link atau ID Google Sheet tidak valid.',
+      });
+    }
+    const email =
+      typeof req.body?.email === 'string' ? req.body.email.trim() : '';
+
+    try {
+      const { title } = await ensurePackBuktiSheetTabs(
+        spreadsheetId,
+        googleToken
+      );
+
+      activeGoogleAccessToken = googleToken;
+      serverGoogleSheetConfig.connected = true;
+      serverGoogleSheetConfig.spreadsheetId = spreadsheetId;
+      serverGoogleSheetConfig.spreadsheetTitle = title;
+      serverGoogleSheetConfig.spreadsheetUrl = buildSpreadsheetUrl(spreadsheetId);
+      serverGoogleSheetConfig.connectedByEmail = email;
+      serverGoogleSheetConfig.tokenExpired = false;
+      serverGoogleSheetConfig.syncError = null;
+
+      // Gabungkan data yang sudah ada di Sheet dengan data app, lalu tulis hasil lengkap ke Sheet
+      await pullAllTabsFromGoogleSheet(
+        spreadsheetId,
+        googleToken,
+        'initial_merge'
+      );
+      await pushAllTabsToGoogleSheet(spreadsheetId, googleToken);
+      startGoogleSheetPoller();
+      broadcastRealtimeSync('google_sheet_pull');
+
+      return res.json({
+        status: 'ok',
+        config: getPublicGoogleSheetConfig(),
+      });
+    } catch (err) {
+      const status = (err as { statusCode?: number })?.statusCode || 500;
+      return res.status(status).json({
+        status: 'error',
+        message:
+          err instanceof Error
+            ? err.message
+            : 'Gagal menghubungkan Google Sheet.',
+      });
+    }
+  });
+
+  app.post('/api/sheets/pull', async (req, res) => {
+    const auth = verifyRequestToken(req, false);
+    if (!auth.valid) {
+      return res.status(auth.status).json(auth.body);
+    }
+    if (
+      !serverGoogleSheetConfig.connected ||
+      !serverGoogleSheetConfig.spreadsheetId ||
+      !activeGoogleAccessToken ||
+      serverGoogleSheetConfig.tokenExpired
+    ) {
+      return res.json({
+        status: 'ok',
+        pulled: false,
+        config: getPublicGoogleSheetConfig(),
+      });
+    }
+    if (isSheetSyncInProgress) {
+      return res.json({
+        status: 'ok',
+        pulled: false,
+        config: getPublicGoogleSheetConfig(),
+      });
+    }
+    try {
+      isSheetSyncInProgress = true;
+      const changed = await pullAllTabsFromGoogleSheet(
+        serverGoogleSheetConfig.spreadsheetId,
+        activeGoogleAccessToken,
+        'live_pull'
+      );
+      if (changed) {
+        broadcastRealtimeSync('google_sheet_pull');
+      }
+      return res.json({
+        status: 'ok',
+        pulled: true,
+        changed,
+        config: getPublicGoogleSheetConfig(),
+      });
+    } catch (err) {
+      const status = (err as { statusCode?: number })?.statusCode || 500;
+      return res.status(status).json({
+        status: 'error',
+        message:
+          err instanceof Error
+            ? err.message
+            : 'Gagal menarik data terbaru dari Google Sheet.',
+      });
+    } finally {
+      isSheetSyncInProgress = false;
+    }
+  });
+
+  app.post('/api/sheets/sync-now', async (req, res) => {
+    const auth = verifyRequestToken(req, false);
+    if (!auth.valid) {
+      return res.status(auth.status).json(auth.body);
+    }
+    const incomingGoogleToken = extractGoogleBearerToken(req);
+    if (incomingGoogleToken && auth.session.peran === 'Admin') {
+      activeGoogleAccessToken = incomingGoogleToken;
+      serverGoogleSheetConfig.tokenExpired = false;
+    }
+
+    if (
+      !serverGoogleSheetConfig.connected ||
+      !serverGoogleSheetConfig.spreadsheetId
+    ) {
+      return res.status(400).json({
+        status: 'error',
+        message: 'Belum ada Google Sheet yang terhubung.',
+      });
+    }
+    if (!activeGoogleAccessToken) {
+      return res.status(401).json({
+        status: 'error',
+        message:
+          'Sesi izin Google telah habis. Admin perlu masuk dengan Google lagi di Pengaturan › Google Sheet.',
+        config: getPublicGoogleSheetConfig(),
+      });
+    }
+
+    try {
+      isSheetSyncInProgress = true;
+      const changed = await pullAllTabsFromGoogleSheet(
+        serverGoogleSheetConfig.spreadsheetId,
+        activeGoogleAccessToken,
+        'live_pull'
+      );
+      await pushAllTabsToGoogleSheet(
+        serverGoogleSheetConfig.spreadsheetId,
+        activeGoogleAccessToken
+      );
+      if (!sheetPollIntervalTimer) {
+        startGoogleSheetPoller();
+      }
+      broadcastRealtimeSync(changed ? 'google_sheet_pull' : 'google_sheet_status');
+      return res.json({
+        status: 'ok',
+        config: getPublicGoogleSheetConfig(),
+      });
+    } catch (err) {
+      const status = (err as { statusCode?: number })?.statusCode || 500;
+      return res.status(status).json({
+        status: 'error',
+        message:
+          err instanceof Error
+            ? err.message
+            : 'Gagal menyinkronkan dengan Google Sheet.',
+        config: getPublicGoogleSheetConfig(),
+      });
+    } finally {
+      isSheetSyncInProgress = false;
+    }
+  });
+
+  app.post('/api/sheets/disconnect', (req, res) => {
+    const auth = verifyRequestToken(req, true); // Wajib Admin
+    if (!auth.valid) {
+      return res.status(auth.status).json(auth.body);
+    }
+    stopGoogleSheetPoller();
+    activeGoogleAccessToken = null;
+    serverGoogleSheetConfig.connected = false;
+    serverGoogleSheetConfig.spreadsheetId = '';
+    serverGoogleSheetConfig.spreadsheetTitle = '';
+    serverGoogleSheetConfig.spreadsheetUrl = '';
+    serverGoogleSheetConfig.connectedByEmail = '';
+    serverGoogleSheetConfig.lastSyncedAt = null;
+    serverGoogleSheetConfig.lastSyncDirection = null;
+    serverGoogleSheetConfig.syncError = null;
+    serverGoogleSheetConfig.tokenExpired = false;
+    lastSyncedFingerprint = '';
+    broadcastRealtimeSync('google_sheet_status');
+    return res.json({
+      status: 'ok',
+      config: getPublicGoogleSheetConfig(),
+    });
+  });
+
+  /**
+   * ==========================================================================
+   * VERIFIKASI KESESUAIAN PRODUK, WARNA, DAN PCS (AI VISION SERVER-SIDE)
+   * Membandingkan label pengiriman dengan barang fisik yang dipacking.
+   * ==========================================================================
+   */
+  app.post('/api/packing-verify/read-label', async (req, res) => {
+    const auth = verifyRequestToken(req, false);
+    if (!auth.valid) {
+      return res.status(auth.status).json(auth.body);
+    }
+
+    const imgCheck = parseAndValidateImageDataUrl(req.body?.imageDataUrl);
+    if (!imgCheck.valid) {
+      return res.status(400).json({
+        status: 'error',
+        message: imgCheck.error,
+      });
+    }
+
+    try {
+      const result = await readShippingLabelWithGemini(
+        imgCheck.mimeType,
+        imgCheck.base64Data
+      );
+      return res.json({
+        status: 'ok',
+        ...result,
+      });
+    } catch (err) {
+      const status = (err as { statusCode?: number })?.statusCode || 502;
+      return res.status(status).json({
+        status: 'error',
+        message:
+          err instanceof Error
+            ? err.message
+            : 'Gagal membaca detail produk pada label pengiriman.',
+      });
+    }
+  });
+
+  app.post('/api/packing-verify/check-items', async (req, res) => {
+    const auth = verifyRequestToken(req, false);
+    if (!auth.valid) {
+      return res.status(auth.status).json(auth.body);
+    }
+
+    const itemsImgCheck = parseAndValidateImageDataUrl(
+      req.body?.itemsImageDataUrl
+    );
+    if (!itemsImgCheck.valid) {
+      return res.status(400).json({
+        status: 'error',
+        message: itemsImgCheck.error,
+      });
+    }
+
+    let labelImage: { mimeType: string; base64Data: string } | null = null;
+    if (req.body?.labelImageDataUrl) {
+      const labelImgCheck = parseAndValidateImageDataUrl(
+        req.body.labelImageDataUrl
+      );
+      if (!labelImgCheck.valid) {
+        return res.status(400).json({
+          status: 'error',
+          message: `Foto label tidak valid: ${labelImgCheck.error}`,
+        });
+      }
+      labelImage = {
+        mimeType: labelImgCheck.mimeType,
+        base64Data: labelImgCheck.base64Data,
+      };
+    }
+
+    const knownLabelItems: PackingItemSpec[] = Array.isArray(req.body?.labelItems)
+      ? req.body.labelItems
+          .slice(0, 20)
+          .map((item: Partial<PackingItemSpec>) => sanitizePackingItem(item))
+          .filter((item: PackingItemSpec | null): item is PackingItemSpec => item !== null)
+      : [];
+
+    try {
+      const verification = await verifyPackedItemsWithGemini({
+        itemsImage: {
+          mimeType: itemsImgCheck.mimeType,
+          base64Data: itemsImgCheck.base64Data,
+        },
+        labelImage,
+        knownLabelItems,
+        autoCheck: Boolean(req.body?.autoCheck),
+      });
+
+      if (verification.status === 'mismatch') {
+        appendServerLogKejadian(
+          auth.session.nama,
+          'Peringatan beda barang',
+          String(req.body?.nomorOrder || '').trim(),
+          String(req.body?.nomorResi || '').trim(),
+          verification.summary
+        );
+      }
+
+      return res.json({
+        status: 'ok',
+        verification,
+      });
+    } catch (err) {
+      const status = (err as { statusCode?: number })?.statusCode || 502;
+      return res.status(status).json({
+        status: 'error',
+        message:
+          err instanceof Error
+            ? err.message
+            : 'Gagal memeriksa kesesuaian barang dengan label.',
+      });
+    }
+  });
+
+  /**
+   * Endpoint membaca Data Packing (wajib membawa token sesi aktif; Packer hanya menerima baris miliknya sendiri)
+   */
+  app.get('/api/data-packing', (req, res) => {
+    const auth = verifyRequestToken(req, false);
+    if (!auth.valid) {
+      return res.status(auth.status).json(auth.body);
+    }
+    const visibleOrders = filterServerOrdersBySession(
+      serverDataPackingRows,
+      auth.session
+    );
+    return res.json({
+      status: 'ok',
+      role: auth.session.peran,
+      orders: visibleOrders,
+      total: visibleOrders.length,
+      patterns: serverPolaNomorRows,
+      devices: serverDaftarPerangkat,
+    });
+  });
+
+  /**
+   * Endpoint Ekspor CSV Data Packing & Log Kejadian (diperiksa di server: HANYA Admin dengan token valid)
+   */
+  app.get('/api/export-csv/data-packing', (req, res) => {
+    const auth = verifyRequestToken(req, true); // WAJIB ADMIN
+    if (!auth.valid) {
+      return res.status(auth.status).json(auth.body);
+    }
+    return res.json({
+      status: 'ok',
+      orders: serverDataPackingRows,
+      total: serverDataPackingRows.length,
+    });
+  });
+
+  app.get('/api/export-csv/log-kejadian', (req, res) => {
+    const auth = verifyRequestToken(req, true); // WAJIB ADMIN
+    if (!auth.valid) {
+      return res.status(auth.status).json(auth.body);
+    }
+    return res.json({
+      status: 'ok',
+      logs: serverLogKejadian,
+      total: serverLogKejadian.length,
+    });
+  });
+
+  // [AWAL BAGIAN YANG DIGANTI DI server.ts: Simpan "Jam Packing" di /api/data-packing/modify & /api/data-packing/classify-unlisted]
+  /**
+   * Endpoint khusus Admin untuk menambah / menempel / menghapus baris di Data Packing
+   */
+  app.post('/api/data-packing/modify', (req, res) => {
+    const auth = verifyRequestToken(req, true); // WAJIB ADMIN
+    if (!auth.valid) {
+      return res.status(auth.status).json(auth.body);
+    }
+
+    const { rows, action } = req.body || {};
+    if (Array.isArray(rows)) {
+      if (action === 'appendSheetRows') {
+        for (const r of rows) {
+          const nomorOrder = cleanColumnNumber(r.nomorOrder);
+          const nomorResi = cleanColumnNumber(r.nomorResi);
+          serverDataPackingRows.push({
+            nomorOrder,
+            nomorResi,
+            namaPacker: String(r.namaPacker ?? '').trim(),
+            tanggalPacking: String(r.tanggalPacking ?? '').trim(),
+            jamPacking: normalizeServerTimeHHMM(r.jamPacking),
+            linkVideo: String(r.linkVideo ?? '').trim(),
+            perangkat: String(r.perangkat ?? '').trim(),
+            sumber: detectOrderSource(nomorOrder, nomorResi),
+          });
+        }
+      } else {
+        serverDataPackingRows.length = 0;
+        for (const r of rows) {
+          const nomorOrder = cleanColumnNumber(r.nomorOrder);
+          const nomorResi = cleanColumnNumber(r.nomorResi);
+          serverDataPackingRows.push({
+            nomorOrder,
+            nomorResi,
+            namaPacker: String(r.namaPacker ?? '').trim(),
+            tanggalPacking: String(r.tanggalPacking ?? '').trim(),
+            jamPacking: normalizeServerTimeHHMM(r.jamPacking),
+            linkVideo: String(r.linkVideo ?? '').trim(),
+            perangkat: String(r.perangkat ?? '').trim(),
+            sumber: detectOrderSource(nomorOrder, nomorResi),
+          });
+        }
+      }
+      broadcastRealtimeSync('orders_modified');
+    }
+
+    return res.json({
+      status: 'ok',
+      orders: serverDataPackingRows,
+      total: serverDataPackingRows.length,
+    });
+  });
+
+  /**
+   * Simpan atau koreksi ("Tukar jenis") baris di "Data Packing" (7 Kolom):
+   * Kolom yang tidak diketahui selalu dibiarkan KOSONG ("").
+   */
+  app.post('/api/data-packing/classify-unlisted', (req, res) => {
+    return withServerScriptLock(() => {
+      const {
+        nomorOrder,
+        nomorResi,
+        scannedCode,
+        namaPacker,
+        tanggalPacking,
+        jamPacking,
+        linkVideo,
+        perangkat,
+        swapColumns,
+      } = req.body || {};
+      const cleanOrder = cleanColumnNumber(nomorOrder);
+      const cleanResi = cleanColumnNumber(nomorResi);
+      const cleanScan = cleanColumnNumber(scannedCode);
+      const cleanPacker = String(namaPacker || '').trim();
+      const cleanTanggal = String(
+        tanggalPacking || getWibDateAndTime().tanggalDDMMYYYY
+      ).trim();
+      const cleanJam = normalizeServerTimeHHMM(jamPacking);
+      const cleanLink = String(linkVideo || '').trim();
+      const cleanPerangkat = String(perangkat ?? '').trim();
+
+      if (!cleanOrder && !cleanResi) {
+        return res.status(400).json({
+          status: 'error',
+          message: 'Nomor Order atau Nomor Resi wajib dipilih sebelum disimpan.',
+        });
+      }
+
+      let matched = false;
+      for (const row of serverDataPackingRows) {
+        const rowOrdLower = row.nomorOrder.trim().toLowerCase();
+        const rowResiLower = row.nomorResi.trim().toLowerCase();
+        const matchOrder =
+          cleanOrder &&
+          (rowOrdLower === cleanOrder.toLowerCase() ||
+            (swapColumns && rowResiLower === cleanOrder.toLowerCase()));
+        const matchResi =
+          cleanResi &&
+          (rowResiLower === cleanResi.toLowerCase() ||
+            (swapColumns && rowOrdLower === cleanResi.toLowerCase()));
+        const matchScan =
+          cleanScan &&
+          (rowOrdLower === cleanScan.toLowerCase() ||
+            rowResiLower === cleanScan.toLowerCase());
+
+        if (matchOrder || matchResi || (swapColumns && matchScan)) {
+          if (swapColumns) {
+            row.nomorOrder = cleanOrder;
+            row.nomorResi = cleanResi;
+          } else {
+            if (cleanOrder) row.nomorOrder = cleanOrder;
+            if (cleanResi) row.nomorResi = cleanResi;
+          }
+          if (cleanPacker) row.namaPacker = cleanPacker;
+          if (cleanTanggal) row.tanggalPacking = cleanTanggal;
+          if (cleanJam) row.jamPacking = cleanJam;
+          if (cleanLink) row.linkVideo = cleanLink;
+          if (perangkat !== undefined) row.perangkat = cleanPerangkat;
+          row.sumber = detectOrderSource(row.nomorOrder, row.nomorResi);
+          matched = true;
+        }
+      }
+
+      if (!matched) {
+        serverDataPackingRows.push({
+          nomorOrder: cleanOrder,
+          nomorResi: cleanResi,
+          namaPacker: cleanPacker,
+          tanggalPacking: cleanTanggal,
+          jamPacking: cleanJam,
+          linkVideo: cleanLink,
+          perangkat: cleanPerangkat,
+          sumber: detectOrderSource(cleanOrder, cleanResi),
+        });
+      }
+
+      broadcastRealtimeSync('orders_classified');
+
+      return res.json({
+        status: 'ok',
+        orders: serverDataPackingRows,
+        total: serverDataPackingRows.length,
+      });
+    });
+  });
+  // [AKHIR BAGIAN YANG DIGANTI DI server.ts: Simpan "Jam Packing" di /api/data-packing/modify & /api/data-packing/classify-unlisted]
+
+  /**
+   * Endpoint Pickup (Penyerahan Paket — Scan Resi Tanpa Video):
+   * - GET /api/pickups: ambil daftar pickup (butuh token sesi valid)
+   * - POST /api/pickups/scan: validasi Nomor Resi terhadap Data Packing (linkVideo terisi / bukti lokal) & langsung simpan
+   */
+  app.get('/api/pickups', (req, res) => {
+    const auth = verifyRequestToken(req, false);
+    if (!auth.valid) {
+      return res.status(auth.status).json(auth.body);
+    }
+    return res.json({
+      status: 'ok',
+      pickups: serverPickupRecords,
+      total: serverPickupRecords.length,
+    });
+  });
+
+  // [AWAL BAGIAN YANG DIGANTI DI server.ts: Endpoint POST /api/pickups/scan Mencari di Nomor Order & Nomor Resi + Deteksi Jenis Nomor Sama dengan Tab Rekam]
+  app.post('/api/pickups/scan', (req, res) => {
+    const auth = verifyRequestToken(req, false);
+    if (!auth.valid) {
+      return res.status(auth.status).json(auth.body);
+    }
+
+    return withServerScriptLock(() => {
+      const rawCode = String(
+        req.body?.code ?? req.body?.scannedCode ?? req.body?.nomorResi ?? ''
+      ).trim();
+      if (!rawCode || rawCode === '-' || rawCode.length > 120) {
+        return res.status(400).json({
+          status: 'error',
+          message: 'Nomor order atau resi pickup tidak valid.',
+        });
+      }
+
+      const perangkat = String(req.body?.perangkat ?? '').trim() || '-';
+      const hasLocalProof = Boolean(req.body?.hasLocalProof);
+      const localNomorResi = String(req.body?.localNomorResi ?? '').trim();
+      const localNomorOrder = String(req.body?.localNomorOrder ?? '').trim();
+
+      const localProofRecordings: RecordingRecord[] = hasLocalProof
+        ? [
+            {
+              id: 'local-proof',
+              tanggal: '',
+              jamMulai: '',
+              jamSelesai: '',
+              durasiDetik: 0,
+              durasiFormatted: '00:00',
+              namaPacker: auth.session.nama,
+              nomorOrder: localNomorOrder,
+              nomorResi: localNomorResi,
+              scannedCode: rawCode,
+              uploadStatus: 'pending',
+              awaitingTypeSelection: false,
+              driveFileUrl: '',
+              driveFolderPath: '',
+              fileName: '',
+              perangkat,
+              version: 1,
+              isManualInput: false,
+              retryCount: 0,
+            },
+          ]
+        : [];
+
+      const evaluation = evaluatePickupScan(
+        rawCode,
+        serverDataPackingRows,
+        localProofRecordings,
+        serverPickupRecords,
+        auth.session.nama,
+        perangkat,
+        new Date(),
+        serverPolaNomorRows
+      );
+
+      if (evaluation.outcome === 'not_found') {
+        return res.json({
+          status: 'ok',
+          outcome: 'not_found',
+          message: evaluation.message,
+          scannedCode: evaluation.scannedCode,
+          detectedType: evaluation.detectedType,
+          nomorOrder: evaluation.nomorOrder,
+          nomorResi: evaluation.nomorResi,
+          pickups: serverPickupRecords,
+        });
+      }
+
+      if (evaluation.outcome === 'already_picked_up') {
+        return res.json({
+          status: 'ok',
+          outcome: 'already_picked_up',
+          message: evaluation.message,
+          scannedCode: evaluation.scannedCode,
+          detectedType: evaluation.detectedType,
+          nomorOrder: evaluation.nomorOrder,
+          nomorResi: evaluation.nomorResi,
+          existingPickup: evaluation.existingPickup,
+          pickups: serverPickupRecords,
+        });
+      }
+
+      if (evaluation.outcome === 'ready_for_instant_recording') {
+        return res.json({
+          status: 'ok',
+          outcome: 'ready_for_instant_recording',
+          message: evaluation.message,
+          scannedCode: evaluation.scannedCode,
+          detectedType: evaluation.detectedType,
+          jenisPickup: 'Instant',
+          nomorOrder: evaluation.nomorOrder,
+          nomorResi: evaluation.nomorResi,
+          pickups: serverPickupRecords,
+        });
+      }
+
+      serverPickupRecords.unshift(evaluation.pickupRecord);
+      broadcastRealtimeSync('pickup_reguler_added');
+
+      return res.json({
+        status: 'ok',
+        outcome: 'success',
+        message: evaluation.message,
+        scannedCode: evaluation.scannedCode,
+        detectedType: evaluation.detectedType,
+        jenisPickup: 'Reguler',
+        nomorOrder: evaluation.nomorOrder,
+        nomorResi: evaluation.nomorResi,
+        pickupRecord: evaluation.pickupRecord,
+        pickups: serverPickupRecords,
+      });
+    });
+  });
+
+  /**
+   * Simpan pickup Jalur B (Paket Instant dengan video rekaman):
+   * Mendukung unggahan langsung (videoBase64) maupun bertahap (uploadId + totalChunks).
+   */
+  app.post('/api/pickups/instant', async (req, res) => {
+    const auth = verifyRequestToken(req, false);
+    if (!auth.valid) {
+      return res.status(auth.status).json(auth.body);
+    }
+
+    const {
+      id: requestedId,
+      nomorOrder,
+      nomorResi,
+      scannedCode,
+      perangkat,
+      durasiDetik,
+      fileName: requestedFileName,
+      mimeType,
+      videoBase64,
+      uploadId,
+      totalChunks,
+      startedAtIso,
+    } = req.body || {};
+
+    const cleanOrder = String(nomorOrder || '').trim();
+    const cleanResi = String(nomorResi || '').trim();
+    const cleanScan = String(scannedCode || cleanOrder || cleanResi).trim();
+    if (!cleanOrder && !cleanResi && !cleanScan) {
+      return res.status(400).json({
+        status: 'error',
+        message: 'Nomor order atau resi pickup Instant tidak valid.',
+      });
+    }
+
+    const recordId =
+      typeof requestedId === 'string' &&
+      /^[a-zA-Z0-9_-]{6,80}$/.test(requestedId.trim())
+        ? requestedId.trim()
+        : `pkp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+
+    const lowerMime = String(mimeType || '').toLowerCase();
+    const ext = lowerMime.includes('mp4') ? 'mp4' : 'webm';
+    const hasChunkedUpload =
+      typeof uploadId === 'string' &&
+      uploadId.trim().length > 0 &&
+      Number.isInteger(Number(totalChunks)) &&
+      Number(totalChunks) > 0;
+
+    let chunkDir = '';
+    let savedVideoPath = '';
+
+    try {
+      if (hasChunkedUpload) {
+        chunkDir = getSafeChunkDir(uploadId);
+        const total = Number(totalChunks);
+        const buffers: Buffer[] = [];
+        for (let i = 0; i < total; i++) {
+          const p = path.join(chunkDir, `chunk_${i}.bin`);
+          if (!fs.existsSync(p)) {
+            return res.status(400).json({
+              status: 'error',
+              message: `Bagian video ke-${i + 1} dari ${total} belum diterima server.`,
+            });
+          }
+          buffers.push(await fs.promises.readFile(p));
+        }
+        const merged = Buffer.concat(buffers);
+        if (merged.length > 0) {
+          fs.mkdirSync(PICKUP_VIDEO_TMP_ROOT, { recursive: true });
+          savedVideoPath = path.join(PICKUP_VIDEO_TMP_ROOT, `${recordId}.${ext}`);
+          await fs.promises.writeFile(savedVideoPath, merged);
+        }
+      } else if (typeof videoBase64 === 'string' && videoBase64.length > 0) {
+        const videoBuf = Buffer.from(videoBase64, 'base64');
+        if (videoBuf.length > 0) {
+          fs.mkdirSync(PICKUP_VIDEO_TMP_ROOT, { recursive: true });
+          savedVideoPath = path.join(PICKUP_VIDEO_TMP_ROOT, `${recordId}.${ext}`);
+          await fs.promises.writeFile(savedVideoPath, videoBuf);
+        }
+      }
+
+      return await withServerScriptLock(() => {
+        const targetOrdersLower = extractNormalizedCodeTokens(cleanOrder).map((t) =>
+          t.toLowerCase()
+        );
+        const targetResisLower = extractNormalizedCodeTokens(cleanResi).map((t) =>
+          t.toLowerCase()
+        );
+        const targetScanLower = cleanScan.toLowerCase();
+
+        const existingPickup = serverPickupRecords.find((p) => {
+          const pOrderTokens = extractNormalizedCodeTokens(p.nomorOrder).map((t) =>
+            t.toLowerCase()
+          );
+          const pResiTokens = extractNormalizedCodeTokens(p.nomorResi).map((t) =>
+            t.toLowerCase()
+          );
+          if (
+            targetResisLower.length > 0 &&
+            pResiTokens.some((t) => targetResisLower.includes(t))
+          ) {
+            return true;
+          }
+          if (
+            targetOrdersLower.length > 0 &&
+            pOrderTokens.some((t) => targetOrdersLower.includes(t))
+          ) {
+            return true;
+          }
+          if (
+            targetScanLower &&
+            (pOrderTokens.includes(targetScanLower) ||
+              pResiTokens.includes(targetScanLower))
+          ) {
+            return true;
+          }
+          return false;
+        });
+
+        if (existingPickup) {
+          if (savedVideoPath && fs.existsSync(savedVideoPath)) {
+            try {
+              fs.unlinkSync(savedVideoPath);
+            } catch {
+              // ignore
+            }
+          }
+          return res.json({
+            status: 'ok',
+            outcome: 'already_picked_up',
+            message: 'Sudah di-pickup',
+            existingPickup,
+            pickups: serverPickupRecords,
+          });
+        }
+
+        const nowDate =
+          typeof startedAtIso === 'string' && startedAtIso
+            ? new Date(startedAtIso)
+            : new Date();
+        const safeStartedDate = Number.isNaN(nowDate.getTime())
+          ? new Date()
+          : nowDate;
+        const resolvedFileName =
+          typeof requestedFileName === 'string' && requestedFileName.trim()
+            ? requestedFileName.trim()
+            : buildPickupVideoFileName(
+                safeStartedDate,
+                cleanOrder || cleanResi || cleanScan,
+                mimeType || 'video/webm'
+              );
+
+        const pickupRecord: ServerPickupRecord = buildInstantPickupRecord({
+          id: recordId,
+          nomorOrder: cleanOrder,
+          nomorResi: cleanResi,
+          namaPetugas: auth.session.nama,
+          perangkat: String(perangkat ?? '').trim() || '-',
+          nowDate: new Date(),
+          durasiDetik: Math.max(1, Number(durasiDetik) || 1),
+          fileName: resolvedFileName,
+          videoUrl: savedVideoPath ? `/api/pickups/video/${recordId}` : '',
+        });
+
+        serverPickupRecords.unshift(pickupRecord);
+        broadcastRealtimeSync('pickup_instant_added');
+
+        return res.json({
+          status: 'ok',
+          outcome: 'success',
+          message: 'Berhasil',
+          pickupRecord,
+          pickups: serverPickupRecords,
+        });
+      });
+    } catch (error) {
+      const message =
+        error instanceof Error
+          ? error.message
+          : 'Gagal menyimpan video pickup Instant.';
+      return res.status(400).json({ status: 'error', message });
+    } finally {
+      if (chunkDir) cleanupChunkDir(chunkDir);
+    }
+  });
+
+  /**
+   * Putar ulang video pickup Instant yang tersimpan sementara di server.
+   */
+  app.get('/api/pickups/video/:id', (req, res) => {
+    const safeId = String(req.params.id || '')
+      .trim()
+      .replace(/[^a-zA-Z0-9_-]/g, '');
+    if (!safeId) {
+      return res.status(400).json({ status: 'error', message: 'ID video tidak valid.' });
+    }
+    const mp4Path = path.join(PICKUP_VIDEO_TMP_ROOT, `${safeId}.mp4`);
+    const webmPath = path.join(PICKUP_VIDEO_TMP_ROOT, `${safeId}.webm`);
+    if (fs.existsSync(mp4Path)) {
+      res.setHeader('Content-Type', 'video/mp4');
+      return res.sendFile(mp4Path);
+    }
+    if (fs.existsSync(webmPath)) {
+      res.setHeader('Content-Type', 'video/webm');
+      return res.sendFile(webmPath);
+    }
+    return res.status(404).json({ status: 'error', message: 'Video pickup tidak ditemukan.' });
+  });
+  // [AKHIR BAGIAN YANG DIGANTI DI server.ts: Endpoint POST /api/pickups/scan & /api/pickups/instant]
+
+  /**
+   * Endpoint Riwayat
+   */
+  app.post('/api/history', (req, res) => {
+    const auth = verifyRequestToken(req, false);
+    if (!auth.valid) {
+      return res.status(auth.status).json(auth.body);
+    }
+
+    const inputRecords = Array.isArray(req.body?.records) ? req.body.records : [];
+    if (auth.session.peran !== 'Admin') {
+      const ownRecords = inputRecords.filter((r: { namaPacker?: string }) => {
+        const rawPacker = String(r?.namaPacker || '').trim().toLowerCase();
+        return rawPacker === auth.session.nama.toLowerCase();
+      });
+      return res.json({
+        status: 'ok',
+        role: 'Packer',
+        records: ownRecords,
+      });
+    }
+
+    return res.json({
+      status: 'ok',
+      role: 'Admin',
+      records: inputRecords,
+    });
+  });
+
+  app.get('/api/history', (req, res) => {
+    const auth = verifyRequestToken(req, false);
+    if (!auth.valid) {
+      return res.status(auth.status).json(auth.body);
+    }
+
+    const recordedRows = serverDataPackingRows.filter((r) => Boolean(r.linkVideo));
+    if (auth.session.peran !== 'Admin') {
+      const ownRows = recordedRows.filter(
+        (r) => r.namaPacker.trim().toLowerCase() === auth.session.nama.toLowerCase()
+      );
+      return res.json({
+        status: 'ok',
+        role: 'Packer',
+        records: ownRows,
+      });
+    }
+
+    return res.json({
+      status: 'ok',
+      role: 'Admin',
+      records: recordedRows,
+    });
+  });
+
+  /**
+   * Endpoint Khusus Admin: Log Login, Daftar Packer, dan Log Kejadian
+   */
+  app.get('/api/login-logs', (req, res) => {
+    const auth = verifyRequestToken(req, true); // WAJIB ADMIN
+    if (!auth.valid) {
+      return res.status(auth.status).json(auth.body);
+    }
+    return res.json({ status: 'ok', logs: serverLoginLogs });
+  });
+
+  app.get('/api/log-kejadian', (req, res) => {
+    const auth = verifyRequestToken(req, true); // WAJIB ADMIN
+    if (!auth.valid) {
+      return res.status(auth.status).json(auth.body);
+    }
+    return res.json({ status: 'ok', logs: serverLogKejadian });
+  });
+
+  /**
+   * Catat pembatalan rekaman, rekam ulang, atau kejadian lain ke tab "Log Kejadian"
+   */
+  app.post('/api/log-kejadian', (req, res) => {
+    const auth = verifyRequestToken(req, false);
+    const { jenis, nomorOrder, nomorResi, keterangan, namaPacker } = req.body || {};
+    const actorName = auth.valid
+      ? auth.session.nama
+      : String(namaPacker || 'Packer').trim();
+
+    const allowedJenis: ServerLogKejadianJenis[] = [
+      'Batal rekaman',
+      'Ubah peran',
+      'Tambah perangkat',
+      'Nonaktifkan perangkat',
+      'Tambah anggota',
+      'Lihat PIN',
+      'Ubah PIN',
+      'Aktifkan anggota',
+      'Nonaktifkan anggota',
+    ];
+    const resolvedJenis: ServerLogKejadianJenis = allowedJenis.includes(jenis)
+      ? jenis
+      : 'Batal rekaman';
+
+    const entry = appendServerLogKejadian(
+      actorName,
+      resolvedJenis,
+      String(nomorOrder || '-').trim() || '-',
+      String(nomorResi || '-').trim() || '-',
+      String(keterangan || '-').trim() || '-'
+    );
+
+    return res.json({ status: 'ok', entry, logs: serverLogKejadian });
+  });
+
+  /**
+   * Endpoint Khusus Admin untuk melihat & mengelola "Daftar Packer"
+   * KEAMANAN WAJIB: PIN TIDAK PERNAH disertakan dalam respons daftar anggota ini!
+   */
+  app.get('/api/admin/packer-roles', (req, res) => {
+    const auth = verifyRequestToken(req, true); // WAJIB ADMIN
+    if (!auth.valid) {
+      return res.status(auth.status).json(auth.body);
+    }
+    return res.json({
+      status: 'ok',
+      packers: getSafePackerRolesList(),
+      loginLogs: serverLoginLogs,
+      logKejadian: serverLogKejadian,
+    });
+  });
+
+  /**
+   * [BARU] Tambah Anggota Baru (Nama + PIN 6 digit + Peran) dari Pengaturan Admin
+   * - Diperiksa di server: HANYA Admin dengan token valid (verifyRequestToken(req, true))
+   * - Validasi nama (2-30 karakter, unik tanpa beda huruf besar/kecil)
+   * - Validasi PIN (tepat 6 digit, tidak boleh kembar semua, tidak boleh berurutan naik/turun)
+   * - Disimpan sebagai string (0 di depan tidak hilang), Status = Aktif, langsung dapat dipakai login
+   * - Dicatat di Log Kejadian ("Tambah anggota") TANPA menulis nilai PIN
+   */
+  app.post('/api/admin/packers/add', (req, res) => {
+    const auth = verifyRequestToken(req, true); // WAJIB ADMIN
+    if (!auth.valid) {
+      return res.status(auth.status).json(auth.body);
+    }
+
+    const existingNames = serverDaftarPacker.map((p) => p.nama);
+    const nameCheck = validateServerUniqueName(req.body?.nama, existingNames, 'anggota');
+    if (!nameCheck.valid) {
+      return res.status(400).json({
+        status: 'error',
+        message: nameCheck.error,
+      });
+    }
+
+    const pinCheck = validateServerPin6Digits(req.body?.pin);
+    if (!pinCheck.valid) {
+      return res.status(400).json({
+        status: 'error',
+        message: pinCheck.error,
+      });
+    }
+
+    const roleNormalized = normalizeRole(req.body?.peran);
+    const { waktuLogKejadian } = getWibDateAndTime();
+    const newPacker: ServerPackerEntry = {
+      nama: nameCheck.cleanedName,
+      pin: pinCheck.cleanedPin, // String 6 digit (0 di depan tetap utuh)
+      peran: roleNormalized,
+      status: 'Aktif',
+      tanggalDitambahkan: waktuLogKejadian,
+      gagalBerturut: 0,
+      terkunciSampai: '',
+      fotoProfilId: '',
+      fotoProfilDataUrl: '',
+      lockedUntilMs: 0,
+    };
+    serverDaftarPacker.push(newPacker);
+    // Username baru wajib menampilkan panduan awal otomatis saat pertama kali login
+    delete serverOnboardingCompleted[newPacker.nama.trim().toLowerCase()];
+    persistDbToDisk();
+
+    // Catat di Log Kejadian TANPA menulis nilai PIN
+    const logEntry = appendServerLogKejadian(
+      auth.session.nama,
+      'Tambah anggota',
+      '-',
+      '-',
+      `Anggota "${newPacker.nama}" (Peran: ${roleNormalized}, Status: Aktif) ditambahkan oleh ${auth.session.nama}`
+    );
+
+    broadcastRealtimeSync('packer_added');
+
+    return res.json({
+      status: 'ok',
+      packer: {
+        nama: newPacker.nama,
+        peran: newPacker.peran,
+        normalizedPeran: roleNormalized,
+        status: newPacker.status,
+        tanggalDitambahkan: newPacker.tanggalDitambahkan,
+        gagalBerturut: 0,
+        terkunciSampai: '',
+        isLocked: false,
+      },
+      packers: getSafePackerRolesList(),
+      logEntry,
+      logKejadian: serverLogKejadian,
+      message: `Anggota "${newPacker.nama}" berhasil ditambahkan dan langsung dapat login.`,
+    });
+  });
+
+  /**
+   * [BARU] Ambil PIN Anggota Saat Layar Detail Anggota Dibuka
+   * - KEAMANAN WAJIB: HANYA dikirim ke HP admin yang meminta saat layar detail anggota dibuka,
+   *   setelah server memverifikasi token Admin (verifyRequestToken(req, true)).
+   * - Permintaan dengan token Packer atau tanpa token ditolak dengan 403 "Akses khusus admin".
+   * - Tercatat di Log Kejadian ("Lihat PIN") TANPA menulis nilai PIN.
+   */
+  app.post('/api/admin/packer-pin', (req, res) => {
+    const auth = verifyRequestToken(req, true); // WAJIB ADMIN
+    if (!auth.valid) {
+      return res.status(auth.status).json(auth.body);
+    }
+
+    const targetName = String(req.body?.nama || '').trim();
+    const target = serverDaftarPacker.find(
+      (p) => p.nama.toLowerCase() === targetName.toLowerCase()
+    );
+    if (!target) {
+      return res.status(404).json({
+        status: 'error',
+        message: 'Nama anggota tidak ditemukan.',
+      });
+    }
+
+    const logEntry = appendServerLogKejadian(
+      auth.session.nama,
+      'Lihat PIN',
+      '-',
+      '-',
+      `PIN anggota "${target.nama}" dilihat oleh admin ${auth.session.nama}`
+    );
+
+    return res.json({
+      status: 'ok',
+      nama: target.nama,
+      pin: target.pin,
+      logEntry,
+      logKejadian: serverLogKejadian,
+    });
+  });
+
+  /**
+   * [BARU] Ubah PIN Anggota dari Layar Detail Anggota
+   * - Diperiksa di server: HANYA Admin dengan token valid (verifyRequestToken(req, true)).
+   * - Validasi PIN 6 digit (tidak boleh angka sama semua, tidak boleh berurutan naik/turun).
+   * - PIN baru langsung berlaku di layar login.
+   * - Tercatat di Log Kejadian ("Ubah PIN") TANPA menulis nilai PIN.
+   */
+  app.post('/api/admin/packer-pin/update', (req, res) => {
+    const auth = verifyRequestToken(req, true); // WAJIB ADMIN
+    if (!auth.valid) {
+      return res.status(auth.status).json(auth.body);
+    }
+
+    const targetName = String(req.body?.nama || '').trim();
+    const target = serverDaftarPacker.find(
+      (p) => p.nama.toLowerCase() === targetName.toLowerCase()
+    );
+    if (!target) {
+      return res.status(404).json({
+        status: 'error',
+        message: 'Nama anggota tidak ditemukan.',
+      });
+    }
+
+    const pinCheck = validateServerPin6Digits(req.body?.newPin ?? req.body?.pin);
+    if (!pinCheck.valid) {
+      return res.status(400).json({
+        status: 'error',
+        message: pinCheck.error,
+      });
+    }
+
+    target.pin = pinCheck.cleanedPin;
+
+    const logEntry = appendServerLogKejadian(
+      auth.session.nama,
+      'Ubah PIN',
+      '-',
+      '-',
+      `PIN anggota "${target.nama}" diubah oleh admin ${auth.session.nama}`
+    );
+
+    persistDbToDisk();
+
+    return res.json({
+      status: 'ok',
+      nama: target.nama,
+      pin: target.pin,
+      logEntry,
+      logKejadian: serverLogKejadian,
+      message: `Kata sandi (PIN) untuk "${target.nama}" berhasil diperbarui.`,
+    });
+  });
+
+  /**
+   * Ubah Peran (Admin / Packer) atau Status (Aktif / Nonaktif)
+   */
+  app.post('/api/admin/packer-roles', (req, res) => {
+    const auth = verifyRequestToken(req, true); // WAJIB ADMIN
+    if (!auth.valid) {
+      return res.status(auth.status).json(auth.body);
+    }
+
+    const { nama, peran, status } = req.body || {};
+    const target = serverDaftarPacker.find(
+      (p) => p.nama.toLowerCase() === String(nama || '').trim().toLowerCase()
+    );
+    if (!target) {
+      return res.status(404).json({ status: 'error', message: 'Nama packer tidak ditemukan' });
+    }
+
+    const oldRoleNormalized = normalizeRole(target.peran);
+    const oldStatus = target.status;
+
+    const nextRoleStr = peran !== undefined ? String(peran).trim() : target.peran;
+    const nextRoleNormalized = normalizeRole(nextRoleStr);
+    const nextStatus: 'Aktif' | 'Nonaktif' =
+      status === 'Nonaktif' ? 'Nonaktif' : status === 'Aktif' ? 'Aktif' : target.status;
+
+    const isLosingActiveAdmin =
+      oldRoleNormalized === 'Admin' &&
+      oldStatus === 'Aktif' &&
+      (nextRoleNormalized !== 'Admin' || nextStatus !== 'Aktif');
+
+    if (isLosingActiveAdmin) {
+      const otherActiveAdmins = serverDaftarPacker.filter(
+        (p) =>
+          p.nama.toLowerCase() !== target.nama.toLowerCase() &&
+          p.status === 'Aktif' &&
+          normalizeRole(p.peran) === 'Admin'
+      );
+      if (otherActiveAdmins.length === 0) {
+        return res.status(400).json({
+          status: 'error',
+          message:
+            'Penolakan: Admin aktif terakhir tidak boleh diubah menjadi Packer atau dinonaktifkan.',
+        });
+      }
+    }
+
+    target.peran = nextRoleStr;
+    target.status = nextStatus;
+
+    const changeDetails: string[] = [];
+    if (oldRoleNormalized !== nextRoleNormalized || (peran !== undefined && oldStatus === nextStatus)) {
+      changeDetails.push(
+        `Peran ${target.nama} diubah dari ${oldRoleNormalized} menjadi ${nextRoleNormalized}`
+      );
+    }
+    if (oldStatus !== nextStatus) {
+      changeDetails.push(`Status ${target.nama} diubah dari ${oldStatus} menjadi ${nextStatus}`);
+    }
+
+    const logJenis: ServerLogKejadianJenis =
+      oldStatus !== nextStatus && oldRoleNormalized === nextRoleNormalized
+        ? nextStatus === 'Aktif'
+          ? 'Aktifkan anggota'
+          : 'Nonaktifkan anggota'
+        : 'Ubah peran';
+
+    const logEntry = appendServerLogKejadian(
+      auth.session.nama,
+      logJenis,
+      '-',
+      '-',
+      changeDetails.join('; ') ||
+        `Peran ${target.nama} diperbarui menjadi ${nextRoleNormalized} oleh ${auth.session.nama}`
+    );
+
+    broadcastRealtimeSync('packer_roles_updated');
+
+    return res.json({
+      status: 'ok',
+      message: `${logEntry.keterangan} (berlaku saat login berikutnya).`,
+      logEntry,
+      logKejadian: serverLogKejadian,
+      packers: getSafePackerRolesList(),
+    });
+  });
+
+  /**
+   * Buka kunci akun packer dari Pengaturan Admin
+   */
+  app.post('/api/admin/unlock-packer', (req, res) => {
+    const auth = verifyRequestToken(req, true); // WAJIB ADMIN
+    if (!auth.valid) {
+      return res.status(auth.status).json(auth.body);
+    }
+
+    const { nama } = req.body || {};
+    const target = serverDaftarPacker.find(
+      (p) => p.nama.toLowerCase() === String(nama || '').trim().toLowerCase()
+    );
+    if (!target) {
+      return res.status(404).json({ status: 'error', message: 'Nama packer tidak ditemukan' });
+    }
+
+    target.gagalBerturut = 0;
+    target.terkunciSampai = '';
+    target.lockedUntilMs = 0;
+
+    broadcastRealtimeSync('packer_unlocked');
+
+    return res.json({
+      status: 'ok',
+      message: `Kunci akun "${target.nama}" telah dibuka (Kolom F = 0, Kolom G dikosongkan).`,
+      packers: getSafePackerRolesList(),
+    });
+  });
+
+  // Proxy route to test Google Apps Script Web App URL (Khusus Admin)
+  app.post('/api/gas-proxy/test', async (req, res) => {
+    const auth = verifyRequestToken(req, true); // WAJIB ADMIN
+    if (!auth.valid) {
+      return res.status(auth.status).json(auth.body);
+    }
+
+    const { scriptUrl } = req.body || {};
+    if (!scriptUrl || typeof scriptUrl !== 'string') {
+      return res.status(400).json({ status: 'error', message: 'URL Google Apps Script belum dikonfigurasi.' });
+    }
+
+    if (!isExternalHttpUrl(scriptUrl.trim())) {
+      return res.json({
+        status: 'ok',
+        message:
+          'Koneksi ke Google Apps Script Web App tertanam (/api/gas-webapp) berhasil! Tab Data Packing (6 Kolom), Daftar Perangkat (3 Kolom), Pola Nomor (6 Kolom), Daftar Packer (7 Kolom), Log Login (5 Kolom), & Log Kejadian siap.',
+      });
+    }
+
+    try {
+      const response = await fetch(scriptUrl.trim(), {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify({ action: 'testConnection', token: auth.session.token }),
+      });
+      const text = await response.text();
+      let data: unknown;
+      try {
+        data = JSON.parse(text);
+      } catch {
+        data = { status: 'ok', raw: text.slice(0, 300) };
+      }
+      return res.json({
+        status: 'ok',
+        message: 'Koneksi ke Google Sheet & Google Drive berhasil!',
+        data,
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Gagal menghubungi Google Apps Script';
+      return res.status(502).json({ status: 'error', message });
+    }
+  });
+
+  // [AWAL BAGIAN YANG DIGANTI DI server.ts: Upload Video Bertahap (Chunked Upload) untuk Rekaman Panjang Hingga 10 Menit di iPhone & Android]
+  const UPLOAD_CHUNK_TMP_ROOT = path.join(os.tmpdir(), 'packbukti_uploads');
+
+  function getSafeChunkDir(uploadId: string): string {
+    const safeId = String(uploadId || '')
+      .trim()
+      .replace(/[^a-zA-Z0-9_-]/g, '');
+    if (!safeId || safeId.length < 4 || safeId.length > 80) {
+      throw new Error('ID upload bertahap tidak valid.');
+    }
+    return path.join(UPLOAD_CHUNK_TMP_ROOT, safeId);
+  }
+
+  function cleanupChunkDir(chunkDir: string): void {
+    try {
+      if (chunkDir && fs.existsSync(chunkDir)) {
+        fs.rmSync(chunkDir, { recursive: true, force: true });
+      }
+    } catch {
+      // abaikan gagal bersih-bersih folder sementara
+    }
+  }
+
+  /**
+   * Menerima 1 bagian (chunk) rekaman video (~1.5 MB) dan menyimpannya ke disk sementara
+   * agar memori server tetap rendah saat mengunggah video 10 menit dari iPhone/Android.
+   */
+  app.post('/api/gas-proxy/upload-chunk', async (req, res) => {
+    try {
+      const { uploadId, chunkIndex, totalChunks, chunkBase64 } = req.body || {};
+      const idx = Number(chunkIndex);
+      const total = Number(totalChunks);
+
+      if (
+        !Number.isInteger(idx) ||
+        idx < 0 ||
+        !Number.isInteger(total) ||
+        total < 1 ||
+        idx >= total ||
+        typeof chunkBase64 !== 'string' ||
+        chunkBase64.length === 0
+      ) {
+        return res.status(400).json({
+          status: 'error',
+          message: 'Data bagian video (chunk) tidak lengkap atau tidak valid.',
+        });
+      }
+
+      const chunkDir = getSafeChunkDir(uploadId);
+      fs.mkdirSync(chunkDir, { recursive: true });
+      const buffer = Buffer.from(chunkBase64, 'base64');
+      const chunkPath = path.join(chunkDir, `chunk_${idx}.bin`);
+      await fs.promises.writeFile(chunkPath, buffer);
+
+      return res.json({
+        status: 'ok',
+        chunkIndex: idx,
+        totalChunks: total,
+        receivedBytes: buffer.length,
+      });
+    } catch (error) {
+      const message =
+        error instanceof Error ? error.message : 'Gagal menyimpan bagian video sementara.';
+      return res.status(400).json({ status: 'error', message });
+    }
+  });
+
+  /**
+   * Upload video ke Drive & catat 1 baris ke "Data Packing" (7 Kolom).
+   * Mendukung mode tunggal (`videoBase64`) maupun mode bertahap (`uploadId` + `totalChunks`).
+   */
+  app.post('/api/gas-proxy/upload', async (req, res) => {
+    const {
+      scriptUrl,
+      metadata,
+      videoBase64,
+      mimeType,
+      uploadId,
+      totalChunks,
+    } = req.body || {};
+
+    const hasChunkedUpload =
+      typeof uploadId === 'string' &&
+      uploadId.trim().length > 0 &&
+      Number.isInteger(Number(totalChunks)) &&
+      Number(totalChunks) > 0;
+
+    let chunkDir = '';
+    let chunkPaths: string[] = [];
+    let totalUploadedBytes = 0;
+
+    if (hasChunkedUpload) {
+      try {
+        chunkDir = getSafeChunkDir(uploadId);
+        const total = Number(totalChunks);
+        for (let i = 0; i < total; i++) {
+          const p = path.join(chunkDir, `chunk_${i}.bin`);
+          if (!fs.existsSync(p)) {
+            return res.status(400).json({
+              status: 'error',
+              message: `Bagian video ke-${i + 1} dari ${total} belum diterima server.`,
+            });
+          }
+          const st = fs.statSync(p);
+          chunkPaths.push(p);
+          totalUploadedBytes += st.size;
+        }
+      } catch (err) {
+        cleanupChunkDir(chunkDir);
+        const message =
+          err instanceof Error ? err.message : 'Gagal memeriksa bagian video bertahap.';
+        return res.status(400).json({ status: 'error', message });
+      }
+    } else if (typeof videoBase64 === 'string' && videoBase64.length > 0) {
+      totalUploadedBytes = Buffer.byteLength(videoBase64, 'base64');
+    }
+
+    if (!scriptUrl || typeof scriptUrl !== 'string' || !isExternalHttpUrl(scriptUrl.trim())) {
+      try {
+        return await withServerScriptLock(async () => {
+          const simulatedFileId = `drive_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+          const folderPath = metadata?.driveFolderPath || 'Rekaman_Packing_ECommerce';
+          const fileUrl = `https://drive.google.com/file/d/${simulatedFileId}/view?usp=drivesdk`;
+
+          if (metadata?.awaitingTypeSelection) {
+            return res.json({
+              status: 'ok',
+              simulated: true,
+              chunked: hasChunkedUpload,
+              uploadedBytes: totalUploadedBytes,
+              fileId: simulatedFileId,
+              fileUrl,
+              folderPath,
+              updatedOrderRows: 0,
+              appendedNewRow: false,
+              awaitingTypeSelection: true,
+              message: 'Video terunggah ke Drive. Menunggu jenis nomor dipilih untuk ditulis ke Data Packing.',
+            });
+          }
+
+          const targetOrderRaw = cleanColumnNumber(metadata?.nomorOrder);
+          const targetOrdersList = targetOrderRaw
+            .split(',')
+            .map((s) => s.trim().toLowerCase())
+            .filter(Boolean);
+
+          const targetResiClean = cleanColumnNumber(metadata?.nomorResi);
+          const targetResi = targetResiClean.toLowerCase();
+          const targetScan = cleanColumnNumber(metadata?.scannedCode).toLowerCase();
+          const packerStarted = String(metadata?.namaPacker || '').trim();
+          const perangkatStarted = String(metadata?.perangkat ?? '').trim();
+          const { tanggalDDMMYYYY, jamHHMM } = getWibDateAndTime();
+          const tanggalStarted = String(
+            metadata?.tanggalPackingStarted || tanggalDDMMYYYY
+          ).trim();
+          const jamStarted =
+            normalizeServerTimeHHMM(
+              metadata?.jamPackingStarted || metadata?.jamMulai
+            ) || jamHHMM;
+
+          let matchedCount = 0;
+          const oldLinksFound: string[] = [];
+
+          for (const row of serverDataPackingRows) {
+            const rowOrder = row.nomorOrder.trim().toLowerCase();
+            const rowResi = row.nomorResi.trim().toLowerCase();
+            const isMatch =
+              (targetOrdersList.length > 0 &&
+                (targetOrdersList.includes(rowOrder) || targetOrdersList.includes(rowResi))) ||
+              (targetResi && (rowResi === targetResi || rowOrder === targetResi)) ||
+              (!metadata?.isManualInput &&
+                targetScan &&
+                (rowOrder === targetScan || rowResi === targetScan));
+
+            if (isMatch) {
+              if (row.linkVideo && !oldLinksFound.includes(row.linkVideo)) {
+                oldLinksFound.push(row.linkVideo);
+              }
+              if (!row.nomorOrder && targetOrdersList.length === 1) {
+                row.nomorOrder = targetOrderRaw;
+              }
+              if (!row.nomorResi && targetResiClean) {
+                row.nomorResi = targetResiClean;
+              }
+              row.namaPacker = packerStarted;
+              row.tanggalPacking = tanggalStarted;
+              row.jamPacking = jamStarted;
+              row.linkVideo = fileUrl;
+              row.perangkat = perangkatStarted;
+              row.sumber = detectOrderSource(row.nomorOrder, row.nomorResi);
+              matchedCount++;
+            }
+          }
+
+          const previousVideoUrl =
+            oldLinksFound.length > 0
+              ? oldLinksFound.join(', ')
+              : String(metadata?.previousVideoUrl || '').trim();
+
+          let appendedNewRow = false;
+          if (matchedCount === 0 && (targetOrderRaw || targetResiClean)) {
+            serverDataPackingRows.push({
+              nomorOrder: targetOrderRaw,
+              nomorResi: targetResiClean,
+              namaPacker: packerStarted,
+              tanggalPacking: tanggalStarted,
+              jamPacking: jamStarted,
+              linkVideo: fileUrl,
+              perangkat: perangkatStarted,
+              sumber: detectOrderSource(targetOrderRaw, targetResiClean),
+            });
+            matchedCount = 1;
+            appendedNewRow = true;
+          }
+
+          broadcastRealtimeSync('recording_uploaded');
+
+          return res.json({
+            status: 'ok',
+            simulated: true,
+            chunked: hasChunkedUpload,
+            uploadedBytes: totalUploadedBytes,
+            fileId: simulatedFileId,
+            fileUrl,
+            folderPath,
+            updatedOrderRows: matchedCount,
+            appendedNewRow,
+            previousVideoUrl,
+            logKejadian: serverLogKejadian,
+            message: 'Tersimpan di Drive & Tab Data Packing (7 Kolom)',
+          });
+        });
+      } finally {
+        if (chunkDir) cleanupChunkDir(chunkDir);
+      }
+    }
+
+    try {
+      const targetMimeType =
+        typeof mimeType === 'string' && mimeType.trim()
+          ? mimeType.trim()
+          : metadata?.fileName?.endsWith('.mp4')
+            ? 'video/mp4'
+            : 'video/webm';
+
+      if (hasChunkedUpload) {
+        const initResp = await fetch(scriptUrl.trim(), {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify({
+            action: 'initResumableDriveUpload',
+            metadata,
+            mimeType: targetMimeType,
+            totalBytes: totalUploadedBytes,
+          }),
+        });
+        const initText = await initResp.text();
+        let initParsed: Record<string, unknown> = {};
+        try {
+          initParsed = JSON.parse(initText);
+        } catch {
+          initParsed = {};
+        }
+
+        const resumableUploadUrl =
+          typeof initParsed.uploadUrl === 'string' ? initParsed.uploadUrl : '';
+
+        if (initParsed.status === 'ok' && resumableUploadUrl) {
+          let offset = 0;
+          let driveResultData: Record<string, unknown> = {};
+
+          for (let i = 0; i < chunkPaths.length; i++) {
+            const chunkBuf = await fs.promises.readFile(chunkPaths[i]);
+            const start = offset;
+            const end = offset + chunkBuf.length - 1;
+            offset += chunkBuf.length;
+
+            const putResp = await fetch(resumableUploadUrl, {
+              method: 'PUT',
+              headers: {
+                'Content-Type': targetMimeType,
+                'Content-Length': String(chunkBuf.length),
+                'Content-Range': `bytes ${start}-${end}/${totalUploadedBytes}`,
+              },
+              body: chunkBuf,
+            });
+
+            if (putResp.status === 200 || putResp.status === 201) {
+              const doneText = await putResp.text();
+              try {
+                driveResultData = JSON.parse(doneText);
+              } catch {
+                driveResultData = {};
+              }
+            } else if (putResp.status !== 308) {
+              const errTxt = await putResp.text().catch(() => '');
+              throw new Error(
+                `Gagal mengirim bagian video ke Google Drive (HTTP ${putResp.status}): ${errTxt.slice(0, 160)}`
+              );
+            }
+          }
+
+          const uploadedFileId =
+            typeof driveResultData.id === 'string' ? driveResultData.id : '';
+          const uploadedFileUrl = uploadedFileId
+            ? `https://drive.google.com/file/d/${uploadedFileId}/view?usp=drivesdk`
+            : '';
+
+          const finalizeResp = await fetch(scriptUrl.trim(), {
+            method: 'POST',
+            headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+            body: JSON.stringify({
+              action: 'finalizeUploadedDriveFile',
+              metadata,
+              fileId: uploadedFileId,
+              fileUrl: uploadedFileUrl,
+              folderPath: initParsed.folderPath || metadata?.driveFolderPath,
+            }),
+          });
+          const finalizeText = await finalizeResp.text();
+          let finalizeParsed: Record<string, unknown> = {};
+          try {
+            finalizeParsed = JSON.parse(finalizeText);
+          } catch {
+            finalizeParsed = { status: finalizeResp.ok ? 'ok' : 'error' };
+          }
+
+          if (finalizeParsed.status === 'error') {
+            return res.status(500).json(finalizeParsed);
+          }
+
+          return res.json({
+            status: 'ok',
+            chunked: true,
+            uploadedBytes: totalUploadedBytes,
+            fileId: finalizeParsed.fileId || uploadedFileId,
+            fileUrl:
+              finalizeParsed.fileUrl ||
+              uploadedFileUrl ||
+              `https://drive.google.com/drive/search?q=${encodeURIComponent(metadata?.fileName || '')}`,
+            folderPath:
+              finalizeParsed.folderPath ||
+              initParsed.folderPath ||
+              metadata?.driveFolderPath,
+            previousVideoUrl: finalizeParsed.previousVideoUrl || '',
+          });
+        }
+
+        if (totalUploadedBytes <= 35 * 1024 * 1024) {
+          const buffers = await Promise.all(
+            chunkPaths.map((p) => fs.promises.readFile(p))
+          );
+          const mergedBase64 = Buffer.concat(buffers).toString('base64');
+          const fallbackResp = await fetch(scriptUrl.trim(), {
+            method: 'POST',
+            headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+            body: JSON.stringify({
+              action: 'uploadRecording',
+              metadata,
+              videoBase64: mergedBase64,
+              mimeType: targetMimeType,
+            }),
+          });
+          const fallbackText = await fallbackResp.text();
+          let fallbackParsed: Record<string, unknown>;
+          try {
+            fallbackParsed = JSON.parse(fallbackText);
+          } catch {
+            fallbackParsed = {
+              status: fallbackResp.ok ? 'ok' : 'error',
+              fileUrl: `https://drive.google.com/drive/search?q=${encodeURIComponent(metadata?.fileName || '')}`,
+            };
+          }
+          if (fallbackParsed.status === 'error') {
+            return res.status(500).json(fallbackParsed);
+          }
+          return res.json({
+            status: 'ok',
+            chunked: true,
+            uploadedBytes: totalUploadedBytes,
+            fileId: fallbackParsed.fileId || '',
+            fileUrl:
+              fallbackParsed.fileUrl ||
+              `https://drive.google.com/drive/search?q=${encodeURIComponent(metadata?.fileName || '')}`,
+            folderPath: fallbackParsed.folderPath || metadata?.driveFolderPath,
+            previousVideoUrl: fallbackParsed.previousVideoUrl || '',
+          });
+        }
+
+        return res.status(502).json({
+          status: 'error',
+          message:
+            'Skrip Google Apps Script perlu diperbarui ke template terbaru agar mendukung upload video besar (>35 MB) secara bertahap.',
+        });
+      }
+
+      const response = await fetch(scriptUrl.trim(), {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify({
+          action: 'uploadRecording',
+          metadata,
+          videoBase64,
+          mimeType: targetMimeType,
+        }),
+      });
+
+      const text = await response.text();
+      let parsed: Record<string, unknown>;
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = {
+          status: response.ok ? 'ok' : 'error',
+          fileUrl: `https://drive.google.com/drive/search?q=${encodeURIComponent(metadata?.fileName || '')}`,
+          rawResponse: text.slice(0, 200),
+        };
+      }
+
+      if (parsed.status === 'error') {
+        return res.status(500).json(parsed);
+      }
+      return res.json({
+        status: 'ok',
+        fileId: parsed.fileId || '',
+        fileUrl:
+          parsed.fileUrl ||
+          `https://drive.google.com/drive/search?q=${encodeURIComponent(metadata?.fileName || '')}`,
+        folderPath: parsed.folderPath || metadata?.driveFolderPath,
+        previousVideoUrl: parsed.previousVideoUrl || '',
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Gagal unggah ke Google Apps Script';
+      return res.status(502).json({ status: 'error', message });
+    } finally {
+      if (chunkDir) cleanupChunkDir(chunkDir);
+    }
+  });
+  // [AKHIR BAGIAN YANG DIGANTI DI server.ts: Upload Video Bertahap (Chunked Upload)]
+
+  if (process.env.NODE_ENV !== 'production') {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distPath = path.join(__dirname, 'dist');
+    app.use(express.static(distPath));
+    app.get('*all', (_req, res) => {
+      res.sendFile(path.join(distPath, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`PackBukti Server listening on http://localhost:${PORT}`);
+  });
+}
+
+startServer();
+// ============================================================================
+// [AKHIR BAGIAN YANG DIGANTI DI server.ts]
+// ============================================================================
