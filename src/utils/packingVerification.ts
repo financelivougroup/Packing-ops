@@ -470,19 +470,71 @@ export function parseAndValidateImageDataUrl(
 }
 
 /**
+ * Format 1 item produk dari label secara ringkas: "Nama Produk (Warna) ×1".
+ */
+export function formatSingleLabelItem(item: PackingItemSpec): string {
+  const name = String(item.productName || '').trim() || 'Produk';
+  const color = String(item.color || '').trim();
+  const hasColor = Boolean(
+    color && color !== '-' && color.toLowerCase() !== 'n/a'
+  );
+  const qty = Math.max(1, Math.round(Number(item.qty) || 1));
+  return hasColor ? `${name} (${color}) ×${qty}` : `${name} ×${qty}`;
+}
+
+/**
  * Format ringkas daftar produk dari label untuk ditampilkan menyatu di kotak Order/Resi.
  */
 export function formatLabelItemsCompact(items: PackingItemSpec[]): string {
   if (!Array.isArray(items) || items.length === 0) return '';
-  return items
-    .map((item) => {
-      const name = String(item.productName || '').trim() || 'Produk';
-      const color = String(item.color || '').trim();
-      const hasColor = Boolean(color && color !== '-' && color.toLowerCase() !== 'n/a');
-      const qty = Math.max(1, Math.round(Number(item.qty) || 1));
-      return hasColor ? `${name} (${color}) ×${qty}` : `${name} ×${qty}`;
-    })
-    .join(', ');
+  return items.map((item) => formatSingleLabelItem(item)).join(', ');
+}
+
+/**
+ * Menentukan indeks produk pada label yang sudah terverifikasi/cocok saat pemantauan kamera.
+ * Mendukung pencocokan parsial per item (misalnya item 1 sudah cocok sebelum item 2 ditampilkan)
+ * serta kuantitas gabungan (mis. 2 baris ×1 cocok dengan 1 deteksi ×2).
+ */
+export function getMatchedLabelItemIndices(
+  labelItems: PackingItemSpec[],
+  result: PackingVerificationResult | null | undefined
+): number[] {
+  if (!Array.isArray(labelItems) || labelItems.length === 0 || !result) {
+    return [];
+  }
+  if (result.status === 'match') {
+    return labelItems.map((_, idx) => idx);
+  }
+  if (!Array.isArray(result.detectedItems) || result.detectedItems.length === 0) {
+    return [];
+  }
+
+  const remainingDetectedQty = result.detectedItems.map((det) =>
+    Math.max(1, Math.round(Number(det.qty) || 1))
+  );
+  const matchedIndices: number[] = [];
+
+  labelItems.forEach((label, labelIdx) => {
+    const needQty = Math.max(1, Math.round(Number(label.qty) || 1));
+    let matchedDetIdx = -1;
+    for (let detIdx = 0; detIdx < result.detectedItems.length; detIdx += 1) {
+      if (remainingDetectedQty[detIdx] < needQty) continue;
+      const det = result.detectedItems[detIdx];
+      if (
+        productNamesMatch(label.productName, det.productName) &&
+        colorsMatch(label.color, det.color)
+      ) {
+        matchedDetIdx = detIdx;
+        break;
+      }
+    }
+    if (matchedDetIdx !== -1) {
+      remainingDetectedQty[matchedDetIdx] -= needQty;
+      matchedIndices.push(labelIdx);
+    }
+  });
+
+  return matchedIndices;
 }
 
 /**

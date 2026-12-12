@@ -40,6 +40,7 @@ import {
   Bell,
   Loader2,
   CheckCircle2,
+  Check,
 } from 'lucide-react';
 import {
   AppSettings,
@@ -69,6 +70,7 @@ import {
   detectOrderSource,
   getOrderRowStableKey,
   isDirectPlayableVideoUrl,
+  getPrimaryRecordingIdentifier,
 } from '../utils/packingLogic';
 import { playSoundFeedback, unlockAudioContext } from '../utils/sound';
 import {
@@ -85,7 +87,8 @@ import { PackingQualityCheckModal } from './PackingQualityCheckModal';
 import {
   type PackingItemSpec,
   type PackingVerificationResult,
-  formatLabelItemsCompact,
+  formatSingleLabelItem,
+  getMatchedLabelItemIndices,
   buildMismatchSignature,
 } from '../utils/packingVerification';
 import type {
@@ -239,6 +242,9 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
   const [qcResult, setQcResult] = useState<PackingVerificationResult | null>(
     null
   );
+  const [verifiedProductIndices, setVerifiedProductIndices] = useState<number[]>(
+    []
+  );
   const qcResultRef = useRef<PackingVerificationResult | null>(null);
   const [qcMismatchBannerDismissed, setQcMismatchBannerDismissed] =
     useState(false);
@@ -260,10 +266,23 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
 
   useEffect(() => {
     qcLabelItemsRef.current = qcLabelItems;
+    setVerifiedProductIndices([]);
   }, [qcLabelItems]);
 
   useEffect(() => {
     qcResultRef.current = qcResult;
+    if (!qcResult) return;
+    const newlyMatched = getMatchedLabelItemIndices(
+      qcLabelItemsRef.current,
+      qcResult
+    );
+    if (newlyMatched.length > 0) {
+      setVerifiedProductIndices((prev) => {
+        const merged = new Set(prev);
+        newlyMatched.forEach((idx) => merged.add(idx));
+        return merged.size === prev.length ? prev : Array.from(merged);
+      });
+    }
   }, [qcResult]);
 
   useEffect(() => {
@@ -1008,6 +1027,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
       // Reset hasil verifikasi QC untuk paket baru
       setQcLabelItems([]);
       setQcResult(null);
+      setVerifiedProductIndices([]);
       setQcMismatchBannerDismissed(false);
       setQcLiveStatusNote(null);
       lastAlertSignatureRef.current = '';
@@ -1975,9 +1995,9 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
     ? 'pS'
     : 'pA';
 
-  const compactLabelProducts = useMemo(
-    () => formatLabelItemsCompact(qcLabelItems),
-    [qcLabelItems]
+  const verifiedProductIndexSet = useMemo(
+    () => new Set(verifiedProductIndices),
+    [verifiedProductIndices]
   );
 
   void isCameraPausedForPhotoPicker;
@@ -2450,107 +2470,151 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
                 )}
               </div>
 
-              {/* Scrim Bawah: Satu Kartu Gabungan Order / Resi / Produk + Tombol STOP DARURAT */}
-              <div className="w-full bg-gradient-to-t from-black/90 via-black/60 to-transparent px-4 pt-6 pb-6 space-y-2.5 pointer-events-auto">
-                <div className="max-w-md mx-auto w-full space-y-2.5">
-                  {/* Kartu Gabungan Order, Resi & Produk dari Label */}
+              {/* Scrim Bawah: 1 Baris Ringkas (Kotak Transparan Abu-Abu + Tombol Stop Sebaris) */}
+              <div className="w-full bg-gradient-to-t from-black/45 via-black/15 to-transparent px-3 pt-6 pb-4 pointer-events-auto">
+                <div className="max-w-md mx-auto w-full flex items-center gap-2">
+                  {/* Kotak Gabungan Nomor (hanya yang terisi) & Daftar Product dengan Centang Bulat */}
                   <div
                     data-testid="active-order-resi-card"
-                    className="bg-neutral-950/82 backdrop-blur-md border border-white/15 rounded-xl px-3.5 py-2.5 space-y-1.5 shadow-lg"
+                    className="flex-1 min-w-0 bg-neutral-500/35 backdrop-blur-md border border-white/25 rounded-xl px-3 py-2 space-y-1.5 shadow-sm"
                   >
-                    <div className="flex items-center justify-between gap-2 text-xs">
-                      <span className="text-neutral-400 shrink-0">Order</span>
-                      <span
-                        data-testid="active-nomor-order"
-                        className="font-mono font-bold text-orange-400 truncate"
-                      >
-                        {activeOrder.nomorOrder || '-'}
-                      </span>
-                    </div>
-                    <div className="flex items-center justify-between gap-2 text-xs">
-                      <span className="text-neutral-400 shrink-0">Resi</span>
-                      <span
-                        data-testid="active-nomor-resi"
-                        className="font-mono font-bold text-emerald-400 truncate"
-                      >
-                        {activeOrder.nomorResi || '-'}
-                      </span>
-                    </div>
+                    {(() => {
+                      const primaryId = getPrimaryRecordingIdentifier({
+                        nomorOrder: activeOrder.nomorOrder,
+                        nomorResi: activeOrder.nomorResi,
+                        scannedCode: activeOrder.scannedCode,
+                      });
+                      if (!primaryId) return null;
+                      return (
+                        <div className="flex items-center justify-between gap-2 text-xs drop-shadow-[0_1px_1.5px_rgba(0,0,0,0.55)]">
+                          <span className="text-white/80 font-medium shrink-0">
+                            {primaryId.label}
+                          </span>
+                          <span
+                            data-testid={
+                              primaryId.label === 'Order'
+                                ? 'active-nomor-order'
+                                : primaryId.label === 'Resi'
+                                ? 'active-nomor-resi'
+                                : 'active-scanned-code'
+                            }
+                            className={`font-mono font-semibold truncate ${
+                              primaryId.colorTone === 'order'
+                                ? 'text-orange-300'
+                                : primaryId.colorTone === 'resi'
+                                ? 'text-emerald-300'
+                                : 'text-white'
+                            }`}
+                          >
+                            {primaryId.value}
+                          </span>
+                        </div>
+                      );
+                    })()}
 
-                    {/* Produk dari Label — menyatu langsung di dalam kotak Order & Resi */}
-                    <div className="pt-1.5 border-t border-white/10">
+                    {/* Daftar Product dengan Tanda Centang Bulat per Item */}
+                    <div className="pt-1.5 border-t border-white/20">
                       <button
                         type="button"
                         data-testid="active-label-product-row"
                         onClick={() => setQcModalOpen(true)}
-                        className="w-full flex items-start justify-between gap-3 text-left text-xs group cursor-pointer"
+                        className="w-full text-left group cursor-pointer space-y-1 drop-shadow-[0_1px_1.5px_rgba(0,0,0,0.55)]"
                       >
-                        <span className="text-neutral-400 shrink-0 pt-0.5">
-                          Label
-                        </span>
-                        <div className="min-w-0 flex-1 text-right">
-                          {compactLabelProducts ? (
-                            <>
-                              <div
-                                data-testid="active-label-product-text"
-                                className="font-semibold text-white leading-snug line-clamp-2 group-hover:text-orange-200 transition-colors"
-                              >
-                                {compactLabelProducts}
-                              </div>
-                              <div
-                                data-testid="active-label-qc-status"
-                                className={`mt-0.5 text-[11px] font-medium inline-flex items-center justify-end gap-1 ${
-                                  qcResult?.status === 'mismatch'
-                                    ? 'text-red-400'
-                                    : qcResult?.status === 'match'
-                                    ? 'text-emerald-400'
-                                    : 'text-neutral-400'
-                                }`}
-                              >
-                                {qcResult?.status === 'mismatch' ? (
-                                  <>
-                                    <AlertTriangle className="w-3 h-3 shrink-0" />
-                                    <span>Tidak sesuai label</span>
-                                  </>
-                                ) : qcResult?.status === 'match' ? (
-                                  <>
-                                    <CheckCircle2 className="w-3 h-3 shrink-0" />
-                                    <span>Sesuai label</span>
-                                  </>
-                                ) : isCheckingItemsLive ? (
-                                  <>
-                                    <Loader2 className="w-3 h-3 animate-spin shrink-0 text-orange-400" />
-                                    <span>Mencocokkan barang...</span>
-                                  </>
-                                ) : (
-                                  <span>Memantau kesesuaian barang...</span>
-                                )}
-                              </div>
-                            </>
+                        <div className="flex items-center justify-between gap-2 text-[11px]">
+                          <span className="text-white/80 font-medium shrink-0">
+                            Product
+                          </span>
+                          {qcLabelItems.length > 0 ? (
+                            <span
+                              data-testid="active-label-qc-status"
+                              className={`text-[10px] font-medium inline-flex items-center gap-1 truncate ${
+                                qcResult?.status === 'mismatch'
+                                  ? 'text-red-300'
+                                  : qcResult?.status === 'match'
+                                  ? 'text-emerald-300'
+                                  : 'text-white/75'
+                              }`}
+                            >
+                              {qcResult?.status === 'mismatch' ? (
+                                <>
+                                  <AlertTriangle className="w-3 h-3 shrink-0" />
+                                  <span>Tidak sesuai</span>
+                                </>
+                              ) : qcResult?.status === 'match' ? (
+                                <>
+                                  <CheckCircle2 className="w-3 h-3 shrink-0" />
+                                  <span>Sesuai</span>
+                                </>
+                              ) : isCheckingItemsLive ? (
+                                <>
+                                  <Loader2 className="w-3 h-3 animate-spin shrink-0 text-orange-300" />
+                                  <span>Mencocokkan...</span>
+                                </>
+                              ) : (
+                                <span>Memantau...</span>
+                              )}
+                            </span>
                           ) : isReadingLabelLive ? (
                             <span
                               data-testid="active-label-reading-indicator"
-                              className="inline-flex items-center justify-end gap-1.5 text-neutral-300 font-medium"
+                              className="inline-flex items-center gap-1 text-white/85 font-medium"
                             >
-                              <Loader2 className="w-3 h-3 animate-spin text-orange-400 shrink-0" />
-                              <span>Membaca produk di label...</span>
+                              <Loader2 className="w-3 h-3 animate-spin text-orange-300 shrink-0" />
+                              <span>Membaca produk...</span>
                             </span>
                           ) : (
                             <span
                               data-testid="active-label-product-empty"
-                              className="text-neutral-400"
+                              className="text-white/75 truncate"
                             >
-                              {qcLiveStatusNote || 'Belum terbaca di label'}
+                              {qcLiveStatusNote || 'Belum terbaca'}
                             </span>
                           )}
                         </div>
+
+                        {qcLabelItems.length > 0 && (
+                          <div
+                            data-testid="active-label-product-text"
+                            className="space-y-1 pt-0.5"
+                          >
+                            {qcLabelItems.map((item, idx) => {
+                              const isChecked = verifiedProductIndexSet.has(idx);
+                              return (
+                                <div
+                                  key={`rec-prod-${idx}-${item.productName}`}
+                                  data-testid="active-product-item-row"
+                                  data-checked={isChecked ? 'true' : 'false'}
+                                  className="flex items-center gap-1.5 text-xs"
+                                >
+                                  <span
+                                    aria-label={
+                                      isChecked
+                                        ? 'Sudah sesuai'
+                                        : 'Menunggu scan barang'
+                                    }
+                                    className={`w-4 h-4 rounded-full inline-flex items-center justify-center shrink-0 transition-colors ${
+                                      isChecked
+                                        ? 'bg-emerald-500 text-white shadow-xs'
+                                        : 'border border-white/55 bg-white/10 text-transparent'
+                                    }`}
+                                  >
+                                    <Check className="w-2.5 h-2.5 stroke-[3]" />
+                                  </span>
+                                  <span className="font-medium text-white leading-snug truncate group-hover:text-orange-200 transition-colors">
+                                    {formatSingleLabelItem(item)}
+                                  </span>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
                       </button>
                     </div>
 
                     {activeOrder.needsTypeSelection && (
                       <div
                         data-testid="unknown-type-inline-panel"
-                        className="pt-2 border-t border-white/15 grid grid-cols-2 gap-2"
+                        className="pt-1.5 border-t border-white/20 grid grid-cols-2 gap-1.5"
                       >
                         <button
                           type="button"
@@ -2558,7 +2622,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
                           onClick={() =>
                             handleSelectUnknownTypeDuringRecording('nomorOrder')
                           }
-                          className="h-9 px-2.5 rounded-lg bg-orange-500/25 hover:bg-orange-500/40 border border-orange-400/70 text-orange-200 font-bold text-xs cursor-pointer truncate"
+                          className="h-8 px-2 rounded-lg bg-orange-500/30 hover:bg-orange-500/45 border border-orange-300/70 text-orange-100 font-semibold text-[11px] cursor-pointer truncate"
                         >
                           Nomor Order
                         </button>
@@ -2568,7 +2632,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
                           onClick={() =>
                             handleSelectUnknownTypeDuringRecording('nomorResi')
                           }
-                          className="h-9 px-2.5 rounded-lg bg-emerald-500/25 hover:bg-emerald-500/40 border border-emerald-400/70 text-emerald-200 font-bold text-xs cursor-pointer truncate"
+                          className="h-8 px-2 rounded-lg bg-emerald-500/30 hover:bg-emerald-500/45 border border-emerald-300/70 text-emerald-100 font-semibold text-[11px] cursor-pointer truncate"
                         >
                           Nomor Resi
                         </button>
@@ -2576,15 +2640,16 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
                     )}
                   </div>
 
-                  {/* Tombol STOP DARURAT */}
+                  {/* Tombol Stop Kecil Sebaris */}
                   <button
                     type="button"
                     data-testid="emergency-stop-btn"
+                    aria-label="Stop rekaman"
                     onClick={() => setShowCancelConfirmDialog(true)}
-                    className="w-full h-12 px-4 rounded-xl bg-red-600 hover:bg-red-500 active:bg-red-700 text-white font-black text-sm uppercase tracking-wider inline-flex items-center justify-center gap-2 shadow-xl cursor-pointer transition-colors"
+                    className="shrink-0 h-9 px-3.5 rounded-full bg-red-600/90 hover:bg-red-500 active:bg-red-700 text-white font-semibold text-xs tracking-wide inline-flex items-center justify-center gap-1.5 shadow-md cursor-pointer transition-colors"
                   >
-                    <StopCircle className="w-5 h-5 shrink-0" />
-                    <span>STOP DARURAT</span>
+                    <StopCircle className="w-4 h-4 shrink-0" />
+                    <span>Stop</span>
                   </button>
                 </div>
               </div>

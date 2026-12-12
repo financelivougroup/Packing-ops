@@ -31,6 +31,7 @@ import {
   classifyCameraStartupError,
   formatDurationMMSS,
   detectOrderSource,
+  getPrimaryRecordingIdentifier,
 } from '../utils/packingLogic';
 import { playSoundFeedback, unlockAudioContext } from '../utils/sound';
 import {
@@ -1644,44 +1645,60 @@ export const PickupView: React.FC<PickupViewProps> = ({
                 )}
               </div>
 
-              {/* Scrim Bawah: Kartu Order/Resi Ringkas + Tombol STOP */}
-              <div className="w-full bg-gradient-to-t from-black/90 via-black/60 to-transparent px-4 pt-8 pb-6 pointer-events-auto">
-                <div className="max-w-md mx-auto w-full space-y-2.5">
+              {/* Scrim Bawah: 1 Baris Ringkas (Kotak Transparan Abu-Abu + Tombol Stop Sebaris) */}
+              <div className="w-full bg-gradient-to-t from-black/45 via-black/15 to-transparent px-3 pt-6 pb-4 pointer-events-auto">
+                <div className="max-w-md mx-auto w-full flex items-center gap-2">
                   <div
                     data-testid="pickup-fullscreen-order-card"
-                    className="bg-neutral-950/82 backdrop-blur-md border border-white/15 rounded-xl px-3.5 py-2.5 space-y-1.5 shadow-lg"
+                    className="flex-1 min-w-0 bg-neutral-500/35 backdrop-blur-md border border-white/25 rounded-xl px-3 py-2 shadow-sm"
                   >
-                    <div className="flex items-center justify-between gap-2 text-xs">
-                      <span className="text-neutral-400 shrink-0">Order</span>
-                      <span
-                        data-testid="pickup-active-nomor-order"
-                        className="font-mono font-bold text-orange-400 truncate"
-                      >
-                        {activeInstantPackage.nomorOrder || '-'}
-                      </span>
-                    </div>
-                    <div className="flex items-center justify-between gap-2 text-xs">
-                      <span className="text-neutral-400 shrink-0">Resi</span>
-                      <span
-                        data-testid="pickup-active-nomor-resi"
-                        className="font-mono font-bold text-emerald-400 truncate"
-                      >
-                        {activeInstantPackage.nomorResi || '-'}
-                      </span>
-                    </div>
+                    {(() => {
+                      const primaryId = getPrimaryRecordingIdentifier({
+                        nomorOrder: activeInstantPackage.nomorOrder,
+                        nomorResi: activeInstantPackage.nomorResi,
+                        scannedCode: activeInstantPackage.scannedCode,
+                      });
+                      if (!primaryId) return null;
+                      return (
+                        <div className="flex items-center justify-between gap-2 text-xs drop-shadow-[0_1px_1.5px_rgba(0,0,0,0.55)]">
+                          <span className="text-white/80 font-medium shrink-0">
+                            {primaryId.label}
+                          </span>
+                          <span
+                            data-testid={
+                              primaryId.label === 'Order'
+                                ? 'pickup-active-nomor-order'
+                                : primaryId.label === 'Resi'
+                                ? 'pickup-active-nomor-resi'
+                                : 'pickup-active-scanned-code'
+                            }
+                            className={`font-mono font-semibold truncate ${
+                              primaryId.colorTone === 'order'
+                                ? 'text-orange-300'
+                                : primaryId.colorTone === 'resi'
+                                ? 'text-emerald-300'
+                                : 'text-white'
+                            }`}
+                          >
+                            {primaryId.value}
+                          </span>
+                        </div>
+                      );
+                    })()}
                   </div>
 
                   <button
                     type="button"
                     data-testid="pickup-stop-btn"
+                    aria-label="Stop rekaman pickup"
                     disabled={isSavingInstant}
                     onClick={() =>
                       void finishInstantRecordingAndSave('manual_stop')
                     }
-                    className="w-full h-12 px-4 rounded-xl bg-red-600 hover:bg-red-500 active:bg-red-700 disabled:opacity-60 text-white font-black text-sm uppercase tracking-wider inline-flex items-center justify-center gap-2 shadow-xl cursor-pointer transition-colors"
+                    className="shrink-0 h-9 px-3.5 rounded-full bg-red-600/90 hover:bg-red-500 active:bg-red-700 disabled:opacity-60 text-white font-semibold text-xs tracking-wide inline-flex items-center justify-center gap-1.5 shadow-md cursor-pointer transition-colors"
                   >
-                    <StopCircle className="w-5 h-5 shrink-0" />
-                    <span>STOP</span>
+                    <StopCircle className="w-4 h-4 shrink-0" />
+                    <span>Stop</span>
                   </button>
                 </div>
               </div>

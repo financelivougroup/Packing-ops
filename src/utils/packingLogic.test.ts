@@ -52,6 +52,7 @@ import {
   isDirectPlayableVideoUrl,
   isPreExistingOnboardedAccount,
   shouldShowOnboardingTour,
+  getPrimaryRecordingIdentifier,
 } from './packingLogic';
 
 describe('PackBukti - Ketentuan Label Shopee & Deteksi Otomatis Pola Nomor', () => {
@@ -1501,6 +1502,61 @@ describe('PackBukti - Ketentuan Label Shopee & Deteksi Otomatis Pola Nomor', () 
     assert.equal(shouldShowOnboardingTour('Fajar', false, true), false);
     // Tanpa username aktif -> tidak muncul
     assert.equal(shouldShowOnboardingTour('', false, false), false);
+  });
+
+  it('Menampilkan hanya 1 kolom Order atau Resi yang terisi pada kartu overlay rekaman', () => {
+    // Hanya Resi terisi -> tampil Resi saja
+    assert.deepEqual(
+      getPrimaryRecordingIdentifier({
+        nomorOrder: '',
+        nomorResi: 'SPXID06837445884C',
+        scannedCode: 'SPXID06837445884C',
+      }),
+      { label: 'Resi', value: 'SPXID06837445884C', colorTone: 'resi' }
+    );
+
+    // Hanya Order terisi (Resi "-") -> tampil Order saja
+    assert.deepEqual(
+      getPrimaryRecordingIdentifier({
+        nomorOrder: '261212MM4XW3VR',
+        nomorResi: '-',
+        scannedCode: '261212MM4XW3VR',
+      }),
+      { label: 'Order', value: '261212MM4XW3VR', colorTone: 'order' }
+    );
+
+    // Keduanya terisi tapi user scan Resi -> tampil Resi
+    assert.deepEqual(
+      getPrimaryRecordingIdentifier({
+        nomorOrder: '261212MM4XW3VR',
+        nomorResi: 'SPXID06837445884C',
+        scannedCode: 'spxid06837445884c',
+      }),
+      { label: 'Resi', value: 'SPXID06837445884C', colorTone: 'resi' }
+    );
+
+    // Keduanya terisi dan user scan Order -> tampil Order
+    assert.deepEqual(
+      getPrimaryRecordingIdentifier({
+        nomorOrder: '261212MM4XW3VR',
+        nomorResi: 'SPXID06837445884C',
+        scannedCode: '261212MM4XW3VR',
+      }),
+      { label: 'Order', value: '261212MM4XW3VR', colorTone: 'order' }
+    );
+
+    // Jenis belum diketahui -> tampil Kode
+    assert.deepEqual(
+      getPrimaryRecordingIdentifier({
+        nomorOrder: '',
+        nomorResi: '',
+        scannedCode: 'ABC999',
+      }),
+      { label: 'Kode', value: 'ABC999', colorTone: 'neutral' }
+    );
+
+    // Semua kosong -> null
+    assert.equal(getPrimaryRecordingIdentifier({}), null);
   });
 });
 

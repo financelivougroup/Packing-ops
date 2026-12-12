@@ -3157,6 +3157,48 @@ export function shouldShowOnboardingTour(
   return !serverCompleted && !localCompleted;
 }
 
+export interface ActiveScanIdentifierDisplay {
+  label: 'Order' | 'Resi' | 'Kode';
+  value: string;
+  colorTone: 'order' | 'resi' | 'neutral';
+}
+
+/**
+ * Memilih satu nomor utama yang terisi (Resi atau Order) untuk ditampilkan pada kartu overlay rekaman
+ * agar tidak menampilkan dua baris sekaligus maupun baris kosong "-".
+ */
+export function getPrimaryRecordingIdentifier(input: {
+  nomorOrder?: string | null;
+  nomorResi?: string | null;
+  scannedCode?: string | null;
+}): ActiveScanIdentifierDisplay | null {
+  const clean = (val?: string | null): string => {
+    const s = String(val || '').trim();
+    return s && s !== '-' ? s : '';
+  };
+
+  const order = clean(input.nomorOrder);
+  const resi = clean(input.nomorResi);
+  const scanned = clean(input.scannedCode);
+
+  if (resi && !order) {
+    return { label: 'Resi', value: resi, colorTone: 'resi' };
+  }
+  if (order && !resi) {
+    return { label: 'Order', value: order, colorTone: 'order' };
+  }
+  if (order && resi) {
+    if (scanned && scanned.toLowerCase() === resi.toLowerCase()) {
+      return { label: 'Resi', value: resi, colorTone: 'resi' };
+    }
+    return { label: 'Order', value: order, colorTone: 'order' };
+  }
+  if (scanned) {
+    return { label: 'Kode', value: scanned, colorTone: 'neutral' };
+  }
+  return null;
+}
+
 // [AKHIR BAGIAN YANG DIGANTI DI src/utils/packingLogic.ts: Dua Jalur Pickup (Jalur A Reguler Tanpa Video & Jalur B Instant Dengan Video + STOP Manual)]
 // ============================================================================
 

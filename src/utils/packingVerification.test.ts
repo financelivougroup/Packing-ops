@@ -6,7 +6,9 @@ import {
   productNamesMatch,
   evaluatePackingComparison,
   parseAndValidateImageDataUrl,
+  formatSingleLabelItem,
   formatLabelItemsCompact,
+  getMatchedLabelItemIndices,
   buildMismatchSignature,
 } from './packingVerification';
 
@@ -134,5 +136,48 @@ test('parseAndValidateImageDataUrl validates MIME types and rejects unsafe paylo
 
   const badScheme = parseAndValidateImageDataUrl('javascript:alert(1)');
   assert.equal(badScheme.valid, false);
+});
+
+test('getMatchedLabelItemIndices tracks per-product checkmarks for partial, duplicate, and full matches', () => {
+  const twoProducts = [
+    { productName: 'LIVOU - Gena Pants', color: 'Hitam', qty: 1 },
+    { productName: 'CASSCA - Soera Satin Top', color: 'Ivory', qty: 1 },
+  ];
+
+  // Format per item
+  assert.equal(
+    formatSingleLabelItem(twoProducts[0]),
+    'LIVOU - Gena Pants (Hitam) ×1'
+  );
+
+  // Partial scan: only item 1 seen so far -> only index 0 gets checked
+  const partialResult = evaluatePackingComparison(twoProducts, [
+    { productName: 'Gena Pants', color: 'Black', qty: 1 },
+  ]);
+  assert.deepEqual(getMatchedLabelItemIndices(twoProducts, partialResult), [0]);
+
+  // Full match -> both indices 0 and 1 get checked
+  const fullResult = evaluatePackingComparison(twoProducts, [
+    { productName: 'Gena Pants', color: 'Hitam', qty: 1 },
+    { productName: 'Soera Satin Top', color: 'Cream', qty: 1 },
+  ]);
+  assert.equal(fullResult.status, 'match');
+  assert.deepEqual(getMatchedLabelItemIndices(twoProducts, fullResult), [0, 1]);
+
+  // Duplicate label rows (2x qty 1) matched by combined qty 2 detection
+  const duplicateRows = [
+    { productName: 'LIVOU - Gena Pants', color: 'Hitam', qty: 1 },
+    { productName: 'LIVOU - Gena Pants', color: 'Hitam', qty: 1 },
+  ];
+  const combinedDetected = evaluatePackingComparison(duplicateRows, [
+    { productName: 'Gena Pants', color: 'Hitam', qty: 2 },
+  ]);
+  assert.deepEqual(
+    getMatchedLabelItemIndices(duplicateRows, combinedDetected),
+    [0, 1]
+  );
+
+  // Null result -> none checked
+  assert.deepEqual(getMatchedLabelItemIndices(twoProducts, null), []);
 });
 
