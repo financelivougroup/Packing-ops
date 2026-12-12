@@ -7,7 +7,7 @@
   "outputDirectory": "dist",
   "productionMode": "host",
   "workload": "web",
-  "runtime": "bare",
+  "runtime": "docker",
   "port": 3000,
   "buildImage": "node:22",
   "domains": [
