@@ -75,6 +75,11 @@ import {
   persistTheme,
 } from './utils/theme';
 import { getConfiguredScriptUrl } from './config';
+import {
+  buildScanStartedPayload,
+  selectRetryableRecordings,
+  upsertOrderRowRealtime,
+} from './utils/gasSync';
 import { playSoundFeedback } from './utils/sound';
 import { AppHeader, RealtimeConnectionStatus } from './components/AppHeader';
 import { PackerSelectScreen } from './components/PackerSelectScreen';
@@ -440,8 +445,7 @@ export function App() {
     void refreshPolaNomorSilently();
     void refreshDevicesSilently();
 
-    const targetUrl = getConfiguredScriptUrl();
-    if (!targetUrl) {
+    if (!sessionToken) {
       const current = enrichOrderRowsWithRecordings(
         loadOrderRows(),
         loadRecordings()
@@ -450,14 +454,20 @@ export function App() {
       return current;
     }
     try {
-      const url = new URL(targetUrl, window.location.origin);
-      url.searchParams.set('action', 'getDataPacking');
-      if (sessionToken) {
-        url.searchParams.set('token', sessionToken);
+      const url = new URL('/api/data-packing', window.location.origin);
+      const targetUrl = getConfiguredScriptUrl();
+      if (targetUrl) {
+        url.searchParams.set('scriptUrl', targetUrl);
       }
-      const res = await fetch(url.toString(), { method: 'GET' });
+      const res = await fetch(url.toString(), {
+        method: 'GET',
+        cache: 'no-store',
+        headers: {
+          Authorization: `Bearer ${sessionToken}`,
+        },
+      });
       const data = await res.json();
-      if (data && data.status === 'ok') {
+      if (res.ok && data && data.status === 'ok') {
         if (Array.isArray(data.patterns) && data.patterns.length > 0) {
           const savedPatterns = savePolaNomorRows(data.patterns);
           setPolaRows(savedPatterns);
@@ -566,6 +576,7 @@ export function App() {
                   item.scannedCode ||
                   item.pickupRecord.nomorResi ||
                   item.pickupRecord.nomorOrder,
+                scriptUrl: getConfiguredScriptUrl(),
                 perangkat: item.pickupRecord.perangkat,
                 hasLocalProof: true,
                 localNomorResi: item.pickupRecord.nomorResi,
@@ -586,6 +597,7 @@ export function App() {
               },
               body: JSON.stringify({
                 id: item.id,
+                scriptUrl: getConfiguredScriptUrl(),
                 nomorOrder: item.pickupRecord.nomorOrder,
                 nomorResi: item.pickupRecord.nomorResi,
                 scannedCode:
@@ -1180,6 +1192,7 @@ export function App() {
                     : {}),
                 },
                 body: JSON.stringify({
+                  scriptUrl: getConfiguredScriptUrl(),
                   nomorOrder: effectiveCompletedRec.nomorOrder,
                   nomorResi: effectiveCompletedRec.nomorResi,
                   scannedCode: effectiveCompletedRec.scannedCode,
@@ -1231,38 +1244,41 @@ export function App() {
   /**
    * Worker antrean upload latar belakang
    */
-  const runUploadQueueWorker = useCallback(async () => {
-    if (isUploadingRef.current) return;
-    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+  const runUploadQueueWorker = useCallback(
+    async (forceRetryFailed = false) => {
+      if (isUploadingRef.current) return;
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
 
-    const currentList = loadRecordings();
-    const pendingItems = currentList.filter(
-      (r) =>
-        r.uploadStatus === 'pending' ||
-        (r.uploadStatus === 'failed' && r.retryCount < 3)
-    );
-    if (pendingItems.length === 0) return;
+      const currentList = loadRecordings();
+      const pendingItems = selectRetryableRecordings(
+        currentList,
+        5,
+        forceRetryFailed
+      );
+      if (pendingItems.length === 0) return;
 
-    isUploadingRef.current = true;
-    setIsUploadingQueue(true);
+      isUploadingRef.current = true;
+      setIsUploadingQueue(true);
 
-    const currentSettings = loadSettings();
-    for (const item of pendingItems) {
-      if (typeof navigator !== 'undefined' && !navigator.onLine) break;
-      await processSingleUpload(item, currentSettings);
-    }
+      const currentSettings = loadSettings();
+      for (const item of pendingItems) {
+        if (typeof navigator !== 'undefined' && !navigator.onLine) break;
+        await processSingleUpload(item, currentSettings);
+      }
 
-    isUploadingRef.current = false;
-    setIsUploadingQueue(false);
-  }, [processSingleUpload]);
+      isUploadingRef.current = false;
+      setIsUploadingQueue(false);
+    },
+    [processSingleUpload]
+  );
 
   useEffect(() => {
     const timer = window.setInterval(() => {
-      void runUploadQueueWorker();
+      void runUploadQueueWorker(false);
       void flushOfflinePickupQueue();
-    }, 6000);
+    }, 5000);
     const handleOnline = () => {
-      void runUploadQueueWorker();
+      void runUploadQueueWorker(true);
       void flushOfflinePickupQueue();
     };
     window.addEventListener('online', handleOnline);
@@ -1275,8 +1291,8 @@ export function App() {
 
   /**
    * Aksi tombol Segarkan di halaman Data:
-   * Memuat ulang data packing dan status pickup terbaru dari database secara ketat,
-   * mengembalikan true bila sukses atau false bila gagal / offline.
+   * Memuat ulang data packing dan status pickup terbaru dari server & Google Spreadsheet tanpa error CORS,
+   * sekaligus memicu ulang antrean upload video yang sempat tertunda.
    */
   const handleRefreshDataView = useCallback(async (): Promise<boolean> => {
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
@@ -1284,8 +1300,7 @@ export function App() {
       return false;
     }
 
-    const targetUrl = getConfiguredScriptUrl();
-    if (!targetUrl) {
+    if (!sessionToken) {
       return false;
     }
 
@@ -1298,23 +1313,30 @@ export function App() {
           },
         }).catch(() => undefined);
       }
-      const ordersUrl = new URL(targetUrl, window.location.origin);
-      ordersUrl.searchParams.set('action', 'getDataPacking');
-      if (sessionToken) {
-        ordersUrl.searchParams.set('token', sessionToken);
+
+      const targetUrl = getConfiguredScriptUrl();
+      const ordersUrl = new URL('/api/data-packing', window.location.origin);
+      const pickupsUrl = new URL('/api/pickups', window.location.origin);
+      if (targetUrl) {
+        ordersUrl.searchParams.set('scriptUrl', targetUrl);
+        pickupsUrl.searchParams.set('scriptUrl', targetUrl);
       }
 
       const [ordersRes, pickupsRes] = await Promise.all([
-        fetch(ordersUrl.toString(), { method: 'GET', cache: 'no-store' }),
-        sessionToken
-          ? fetch('/api/pickups', {
-              method: 'GET',
-              cache: 'no-store',
-              headers: {
-                Authorization: `Bearer ${sessionToken}`,
-              },
-            })
-          : Promise.resolve(null),
+        fetch(ordersUrl.toString(), {
+          method: 'GET',
+          cache: 'no-store',
+          headers: {
+            Authorization: `Bearer ${sessionToken}`,
+          },
+        }),
+        fetch(pickupsUrl.toString(), {
+          method: 'GET',
+          cache: 'no-store',
+          headers: {
+            Authorization: `Bearer ${sessionToken}`,
+          },
+        }),
       ]);
 
       if (!ordersRes.ok) {
@@ -1325,15 +1347,9 @@ export function App() {
         return false;
       }
 
-      if (pickupsRes) {
-        if (!pickupsRes.ok) {
-          return false;
-        }
+      if (pickupsRes && pickupsRes.ok) {
         const pickupsData = await pickupsRes.json();
-        if (!pickupsData || pickupsData.status !== 'ok') {
-          return false;
-        }
-        if (Array.isArray(pickupsData.pickups)) {
+        if (pickupsData && pickupsData.status === 'ok' && Array.isArray(pickupsData.pickups)) {
           mergeServerPickups(pickupsData.pickups as PickupRecord[]);
         }
       }
@@ -1356,7 +1372,7 @@ export function App() {
 
       setConnectionStatus('online');
       void flushOfflinePickupQueue();
-      void runUploadQueueWorker();
+      void runUploadQueueWorker(true);
       return true;
     } catch {
       return false;
@@ -1369,6 +1385,66 @@ export function App() {
     flushOfflinePickupQueue,
     runUploadQueueWorker,
   ]);
+
+  /**
+   * Callback realtime saat scan barcode / mulai rekam:
+   * Langsung mencatat nomor order/resi ke Data Packing & Spreadsheet tanpa menunggu video selesai.
+   */
+  const handleRecordingStarted = useCallback(
+    (
+      matchedOrder: MatchedOrder,
+      startedAtDate: Date,
+      startedDeviceName: string
+    ) => {
+      const isAwaitingType = Boolean(
+        matchedOrder.isManual &&
+          (matchedOrder.needsTypeSelection ||
+            (!matchedOrder.nomorOrder && !matchedOrder.nomorResi))
+      );
+      if (isAwaitingType) return;
+
+      const startParts = getWibDateTimeParts(startedAtDate);
+      const currentPacker = activePackerName || settings.packerName || 'Packer';
+      const payload = buildScanStartedPayload({
+        nomorOrder: matchedOrder.nomorOrder,
+        nomorResi: matchedOrder.nomorResi,
+        scannedCode: matchedOrder.scannedCode,
+        namaPacker: currentPacker,
+        tanggalPacking: startParts.tanggalDDMMYYYY,
+        jamPacking: startParts.jamMenit,
+        perangkat: String(startedDeviceName ?? '').trim(),
+        isManualInput: matchedOrder.isManual,
+      });
+      if (!payload) return;
+
+      setOrderRows((prevRows) => {
+        const updatedRows = upsertOrderRowRealtime(prevRows, {
+          ...payload,
+          linkVideo: '',
+          sumber: detectOrderSource(payload.nomorOrder, payload.nomorResi),
+        });
+        saveOrderRows(updatedRows);
+        return updatedRows;
+      });
+
+      if (sessionToken && (typeof navigator === 'undefined' || navigator.onLine)) {
+        fetch('/api/data-packing/record-scan', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${sessionToken}`,
+          },
+          body: JSON.stringify({
+            scriptUrl: getConfiguredScriptUrl(),
+            ...payload,
+          }),
+        }).catch(() => {
+          // Akan tersinkron otomatis saat upload video selesai
+        });
+      }
+    },
+    [activePackerName, settings.packerName, sessionToken]
+  );
 
   /**
    * Callback saat perekaman selesai di layar Scanner
@@ -1458,6 +1534,23 @@ export function App() {
         saveRecordings(next);
         return next;
       });
+      if (!isAwaitingType && (finalOrder || finalResi)) {
+        setOrderRows((prevRows) => {
+          const updatedRows = upsertOrderRowRealtime(prevRows, {
+            nomorOrder: finalOrder,
+            nomorResi: finalResi,
+            scannedCode: matchedOrder.scannedCode,
+            namaPacker: currentPacker,
+            tanggalPacking: startParts.tanggalDDMMYYYY,
+            jamPacking: startParts.jamMenit,
+            linkVideo: '',
+            perangkat: recordedDeviceAtStart,
+            sumber: detectOrderSource(finalOrder, finalResi),
+          });
+          saveOrderRows(updatedRows);
+          return updatedRows;
+        });
+      }
       triggerRealtimeRowHighlight([
         getOrderRowStableKey({
           nomorOrder: finalOrder,
@@ -1467,11 +1560,8 @@ export function App() {
         }),
       ]);
 
-      setTimeout(() => {
-        const latestRec =
-          loadRecordings().find((r) => r.id === recordId) || newRecord;
-        void processSingleUpload(latestRec, settings);
-      }, 1500);
+      // Langsung unggah video ke Google Drive & perbarui Spreadsheet tanpa jeda buatan
+      void processSingleUpload(newRecord, settings);
     },
     [
       activePackerName,
@@ -1521,6 +1611,7 @@ export function App() {
             ...(sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {}),
           },
           body: JSON.stringify({
+            scriptUrl: getConfiguredScriptUrl(),
             nomorOrder: finalRec.nomorOrder,
             nomorResi: finalRec.nomorResi,
             scannedCode: finalRec.scannedCode,
@@ -1617,6 +1708,7 @@ export function App() {
             },
             body: JSON.stringify({
               code: cleanCode,
+              scriptUrl: getConfiguredScriptUrl(),
               perangkat: currentPerangkat,
               hasLocalProof: Boolean(localMatchedRec),
               localNomorResi: localMatchedRec?.nomorResi || '',
@@ -1864,6 +1956,7 @@ export function App() {
               },
               body: JSON.stringify({
                 id: recordId,
+                scriptUrl: getConfiguredScriptUrl(),
                 nomorOrder: params.nomorOrder,
                 nomorResi: params.nomorResi,
                 scannedCode: params.scannedCode,
@@ -1886,6 +1979,7 @@ export function App() {
               },
               body: JSON.stringify({
                 id: recordId,
+                scriptUrl: getConfiguredScriptUrl(),
                 nomorOrder: params.nomorOrder,
                 nomorResi: params.nomorResi,
                 scannedCode: params.scannedCode,
@@ -2131,6 +2225,7 @@ export function App() {
               polaRows={polaRows}
               onRefreshOrderRows={refreshOrderRowsSilently}
               recordings={recordings}
+              onRecordingStarted={handleRecordingStarted}
               onRecordingFinished={handleRecordingFinished}
               onRecordingCancelled={handleRecordingCancelled}
               onUpdateManualRecord={handleUpdateManualRecord}

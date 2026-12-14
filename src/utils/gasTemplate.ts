@@ -47,6 +47,7 @@ const TAB_LOG_LOGIN = "Log Login";
 const TAB_LOG_KEJADIAN = "Log Kejadian";
 const TAB_POLA_NOMOR = "Pola Nomor";
 const TAB_DAFTAR_PERANGKAT = "Daftar Perangkat";
+const TAB_DATA_PICKUP = "Data Pickup";
 
 const MAX_PIN_ATTEMPTS = 5;
 const LOCK_DURATION_MS = 15 * 60 * 1000; // 15 menit (sesuai aturan A3)
@@ -394,6 +395,40 @@ function doPost(e) {
     }
     // [AKHIR BAGIAN YANG DIGANTI DI Google Apps Script: Dukungan Upload Resumable Google Drive]
 
+    if (action === "recordScanStarted") {
+      const scanMeta = payload.scanMetadata || {};
+      const scanWrite = writeToDataPackingSheet(ss, scanMeta, "");
+      return jsonResponse({
+        status: "ok",
+        action: "recordScanStarted",
+        updatedOrderRows: scanWrite.updatedRows,
+        appendedNewRow: scanWrite.appendedNewRow
+      });
+    }
+
+    if (action === "classifyDataPacking") {
+      const clsData = payload.classifyData || {};
+      const clsWrite = writeToDataPackingSheet(ss, clsData, clsData.linkVideo || "");
+      return jsonResponse({
+        status: "ok",
+        action: "classifyDataPacking",
+        updatedOrderRows: clsWrite.updatedRows,
+        appendedNewRow: clsWrite.appendedNewRow
+      });
+    }
+
+    if (action === "getPickups") {
+      return jsonResponse({
+        status: "ok",
+        pickups: readDataPickupRows(ss)
+      });
+    }
+
+    if (action === "recordPickup") {
+      const pData = payload.pickupData || {};
+      return recordPickupToSheetAndDrive(ss, pData);
+    }
+
     // Upload dari antrean tertunda tetap berjalan dan TIDAK bergantung pada masa berlaku token
     const meta = payload.metadata || {};
     const base64Video = payload.videoBase64 || "";
@@ -701,6 +736,126 @@ function ensureSheetsExist(ss) {
     sheetPerangkat.getRange(2, 1, 1, 3).setValues([
       ["HP-Gudang-01", "Ya", tglHariIni]
     ]);
+  }
+
+  // 7. Tab "Data Pickup" (8 Kolom: Nomor Order, Nomor Resi, Jenis Pickup, Nama Petugas, Tanggal Pickup, Jam Pickup, Link Video, Perangkat)
+  let sheetPickup = ss.getSheetByName(TAB_DATA_PICKUP);
+  if (!sheetPickup) {
+    sheetPickup = ss.insertSheet(TAB_DATA_PICKUP);
+    const headersPickup = [
+      "Nomor Order",
+      "Nomor Resi",
+      "Jenis Pickup",
+      "Nama Petugas",
+      "Tanggal Pickup",
+      "Jam Pickup",
+      "Link Video",
+      "Perangkat"
+    ];
+    sheetPickup.getRange(1, 1, 1, headersPickup.length).setValues([headersPickup])
+      .setFontWeight("bold")
+      .setBackground("#0f172a")
+      .setFontColor("#ffffff");
+    sheetPickup.setFrozenRows(1);
+    sheetPickup.getRange("A:B").setNumberFormat("@");
+  }
+}
+
+function readDataPickupRows(ss) {
+  var sheet = ss.getSheetByName(TAB_DATA_PICKUP);
+  if (!sheet) return [];
+  var data = sheet.getDataRange().getDisplayValues();
+  var richValues = sheet.getDataRange().getRichTextValues();
+  if (data.length <= 1) return [];
+  var rows = [];
+  for (var i = data.length - 1; i >= 1; i--) {
+    var r = data[i];
+    var nomorOrder = String(r[0] || "").trim();
+    var nomorResi = String(r[1] || "").trim();
+    if (!nomorOrder && !nomorResi) continue;
+    var richCell = richValues[i] && richValues[i][6] ? richValues[i][6] : null;
+    var videoUrl = (richCell && richCell.getLinkUrl()) ? richCell.getLinkUrl() : String(r[6] || "").trim();
+    if (videoUrl === "Lihat video") videoUrl = "";
+    rows.push({
+      id: "gas_pkp_" + i + "_" + (nomorResi || nomorOrder),
+      nomorOrder: nomorOrder,
+      nomorResi: nomorResi,
+      jenisPickup: String(r[2] || "").trim() === "Instant" ? "Instant" : "Reguler",
+      namaPetugas: String(r[3] || "").trim(),
+      tanggalPickup: String(r[4] || "").trim(),
+      jamPickup: String(r[5] || "").trim(),
+      videoUrl: videoUrl,
+      perangkat: String(r[7] || "").trim()
+    });
+  }
+  return rows;
+}
+
+function recordPickupToSheetAndDrive(ss, pData) {
+  var lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    var sheetPickup = ss.getSheetByName(TAB_DATA_PICKUP);
+    if (!sheetPickup) {
+      ensureSheetsExist(ss);
+      sheetPickup = ss.getSheetByName(TAB_DATA_PICKUP);
+    }
+    var nomorOrder = String(pData.nomorOrder || "").trim();
+    var nomorResi = String(pData.nomorResi || "").trim();
+    if (nomorOrder === "-") nomorOrder = "";
+    if (nomorResi === "-") nomorResi = "";
+    if (!nomorOrder && !nomorResi) {
+      return jsonResponse({ status: "error", message: "Nomor Order atau Resi pickup kosong." });
+    }
+
+    var jenisPickup = String(pData.jenisPickup || "Reguler").trim() === "Instant" ? "Instant" : "Reguler";
+    var namaPetugas = String(pData.namaPetugas || "Petugas").trim();
+    var now = new Date();
+    var tanggalPickup = String(pData.tanggalPickup || Utilities.formatDate(now, "Asia/Jakarta", "dd/MM/yyyy")).trim();
+    var jamPickup = String(pData.jamPickup || Utilities.formatDate(now, "Asia/Jakarta", "HH:mm")).trim();
+    var perangkat = String(pData.perangkat || "").trim();
+    var fileUrl = String(pData.linkVideo || "").trim();
+    var fileId = "";
+
+    if (pData.videoBase64 && String(pData.videoBase64).length > 0) {
+      var rootFolder = getOrCreateRootFolder();
+      var dateFolderName = Utilities.formatDate(now, "Asia/Jakarta", "yyyy-MM-dd");
+      var dateFolder = getOrCreateSubFolder(rootFolder, dateFolderName);
+      var pickupRoot = getOrCreateSubFolder(dateFolder, "Pickup");
+      var petugasFolder = getOrCreateSubFolder(pickupRoot, sanitizeFolderName(namaPetugas));
+      var decodedBytes = Utilities.base64Decode(String(pData.videoBase64));
+      var mimeType = String(pData.mimeType || "video/mp4");
+      var fileName = String(pData.fileName || ("Pickup_" + (nomorOrder || nomorResi) + ".mp4"));
+      var blob = Utilities.newBlob(decodedBytes, mimeType, fileName);
+      var driveFile = petugasFolder.createFile(blob);
+      fileId = driveFile.getId();
+      fileUrl = driveFile.getUrl();
+    }
+
+    var newRowNum = sheetPickup.getLastRow() + 1;
+    sheetPickup.getRange(newRowNum, 1).setNumberFormat("@").setValue(nomorOrder);
+    sheetPickup.getRange(newRowNum, 2).setNumberFormat("@").setValue(nomorResi);
+    sheetPickup.getRange(newRowNum, 3).setValue(jenisPickup);
+    sheetPickup.getRange(newRowNum, 4).setValue(namaPetugas);
+    sheetPickup.getRange(newRowNum, 5).setValue(parseToSheetDateObject(tanggalPickup)).setNumberFormat("dd/mm/yyyy");
+    sheetPickup.getRange(newRowNum, 6).setValue(jamPickup).setNumberFormat("HH:mm");
+    if (fileUrl) {
+      var richLink = SpreadsheetApp.newRichTextValue().setText("Lihat video").setLinkUrl(fileUrl).build();
+      sheetPickup.getRange(newRowNum, 7).setRichTextValue(richLink);
+    } else {
+      sheetPickup.getRange(newRowNum, 7).setValue("");
+    }
+    sheetPickup.getRange(newRowNum, 8).setNumberFormat("@").setValue(perangkat);
+    SpreadsheetApp.flush();
+
+    return jsonResponse({
+      status: "ok",
+      fileId: fileId,
+      fileUrl: fileUrl,
+      message: "Data pickup tersimpan di Spreadsheet & Drive."
+    });
+  } finally {
+    lock.releaseLock();
   }
 }
 

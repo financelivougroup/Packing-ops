@@ -40,6 +40,11 @@ import {
   type RecordingRecord,
 } from './src/utils/packingLogic.ts';
 import {
+  isExternalGasUrl,
+  parseGasResponseJson,
+  resolveEffectiveGasScriptUrl,
+} from './src/utils/gasSync.ts';
+import {
   SHEET_TABS,
   ALL_SYNCED_SHEET_TABS,
   extractSpreadsheetId,
@@ -1384,7 +1389,99 @@ function verifyRequestToken(
 }
 
 function isExternalHttpUrl(url: string): boolean {
-  return /^https?:\/\//i.test(url) && !url.includes('localhost:3000/api/gas-webapp');
+  return isExternalGasUrl(url);
+}
+
+function getServerGasScriptUrl(requestedUrl?: unknown): string {
+  return resolveEffectiveGasScriptUrl(requestedUrl, [
+    process.env.VITE_GOOGLE_SCRIPT_URL,
+    process.env.GOOGLE_SCRIPT_URL,
+    process.env.GAS_WEBAPP_URL,
+  ]);
+}
+
+function upsertServerDataPackingRow(params: {
+  nomorOrder?: unknown;
+  nomorResi?: unknown;
+  scannedCode?: unknown;
+  namaPacker?: unknown;
+  tanggalPacking?: unknown;
+  jamPacking?: unknown;
+  linkVideo?: unknown;
+  perangkat?: unknown;
+  isManualInput?: boolean;
+  preserveExistingLinkIfEmpty?: boolean;
+}): { matchedCount: number; appendedNewRow: boolean; oldLinksFound: string[] } {
+  const targetOrderRaw = cleanColumnNumber(params.nomorOrder);
+  const targetOrdersList = targetOrderRaw
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  const targetResiClean = cleanColumnNumber(params.nomorResi);
+  const targetResi = targetResiClean.toLowerCase();
+  const targetScan = cleanColumnNumber(params.scannedCode).toLowerCase();
+  const packerStarted = String(params.namaPacker || '').trim();
+  const perangkatStarted = String(params.perangkat ?? '').trim();
+  const { tanggalDDMMYYYY, jamHHMM } = getWibDateAndTime();
+  const tanggalStarted = String(params.tanggalPacking || tanggalDDMMYYYY).trim();
+  const jamStarted = normalizeServerTimeHHMM(params.jamPacking) || jamHHMM;
+  const incomingLink = String(params.linkVideo || '').trim();
+
+  let matchedCount = 0;
+  const oldLinksFound: string[] = [];
+
+  for (const row of serverDataPackingRows) {
+    const rowOrder = row.nomorOrder.trim().toLowerCase();
+    const rowResi = row.nomorResi.trim().toLowerCase();
+    const isMatch =
+      (targetOrdersList.length > 0 &&
+        (targetOrdersList.includes(rowOrder) || targetOrdersList.includes(rowResi))) ||
+      (targetResi && (rowResi === targetResi || rowOrder === targetResi)) ||
+      (!params.isManualInput &&
+        targetScan &&
+        (rowOrder === targetScan || rowResi === targetScan));
+
+    if (isMatch) {
+      if (row.linkVideo && !oldLinksFound.includes(row.linkVideo)) {
+        oldLinksFound.push(row.linkVideo);
+      }
+      if (!row.nomorOrder && targetOrdersList.length === 1) {
+        row.nomorOrder = targetOrderRaw;
+      }
+      if (!row.nomorResi && targetResiClean) {
+        row.nomorResi = targetResiClean;
+      }
+      if (packerStarted) row.namaPacker = packerStarted;
+      if (tanggalStarted) row.tanggalPacking = tanggalStarted;
+      if (jamStarted) row.jamPacking = jamStarted;
+      if (incomingLink || !params.preserveExistingLinkIfEmpty) {
+        if (incomingLink) {
+          row.linkVideo = incomingLink;
+        }
+      }
+      if (perangkatStarted) row.perangkat = perangkatStarted;
+      row.sumber = detectOrderSource(row.nomorOrder, row.nomorResi);
+      matchedCount++;
+    }
+  }
+
+  let appendedNewRow = false;
+  if (matchedCount === 0 && (targetOrderRaw || targetResiClean)) {
+    serverDataPackingRows.push({
+      nomorOrder: targetOrderRaw,
+      nomorResi: targetResiClean,
+      namaPacker: packerStarted,
+      tanggalPacking: tanggalStarted,
+      jamPacking: jamStarted,
+      linkVideo: incomingLink,
+      perangkat: perangkatStarted,
+      sumber: detectOrderSource(targetOrderRaw, targetResiClean),
+    });
+    matchedCount = 1;
+    appendedNewRow = true;
+  }
+
+  return { matchedCount, appendedNewRow, oldLinksFound };
 }
 
 function cleanColumnNumber(raw: unknown): string {
@@ -1435,6 +1532,15 @@ async function startServer() {
 
   app.get('/api/health', (_req, res) => {
     res.json({ status: 'ok', service: 'PackBukti Backend Proxy' });
+  });
+
+  app.get('/api/config', (_req, res) => {
+    const externalUrl = getServerGasScriptUrl();
+    res.json({
+      status: 'ok',
+      hasExternalGas: Boolean(externalUrl),
+      scriptUrl: externalUrl || '/api/gas-webapp',
+    });
   });
 
   /**
@@ -1818,23 +1924,23 @@ async function startServer() {
    * - POST /api/admin/devices/deactivate: menonaktifkan perangkat (WAJIB Admin, catat Log Kejadian)
    */
   app.get('/api/devices', async (req, res) => {
-    const scriptUrl =
-      typeof req.query.scriptUrl === 'string' ? req.query.scriptUrl.trim() : '';
+    const scriptUrl = getServerGasScriptUrl(req.query.scriptUrl);
 
-    if (scriptUrl && isExternalHttpUrl(scriptUrl)) {
+    if (scriptUrl) {
       try {
         const url = new URL(scriptUrl);
         url.searchParams.set('action', 'getDevices');
         const response = await fetch(url.toString(), { method: 'GET' });
         const text = await response.text();
-        const data = JSON.parse(text);
-        if (data && Array.isArray(data.devices)) {
+        const parsed = parseGasResponseJson(text, response.ok, response.status);
+        if (parsed.ok && parsed.data && Array.isArray(parsed.data.devices)) {
+          const devices = parsed.data.devices as ServerDaftarPerangkatRow[];
           return res.json({
             status: 'ok',
-            devices: data.devices,
-            activeDevices: data.devices
-              .filter((d: ServerDaftarPerangkatRow) => d.aktif === 'Ya')
-              .map((d: ServerDaftarPerangkatRow) => d.namaPerangkat),
+            devices,
+            activeDevices: devices
+              .filter((d) => d.aktif === 'Ya')
+              .map((d) => d.namaPerangkat),
           });
         }
       } catch {
@@ -1942,21 +2048,20 @@ async function startServer() {
    * Endpoint membaca & memperbarui tab "Pola Nomor" (6 Kolom):
    */
   app.get('/api/pola-nomor', async (req, res) => {
-    const scriptUrl =
-      typeof req.query.scriptUrl === 'string' ? req.query.scriptUrl.trim() : '';
+    const scriptUrl = getServerGasScriptUrl(req.query.scriptUrl);
 
-    if (scriptUrl && isExternalHttpUrl(scriptUrl)) {
+    if (scriptUrl) {
       try {
         const url = new URL(scriptUrl);
         url.searchParams.set('action', 'getPolaNomor');
         const response = await fetch(url.toString(), { method: 'GET' });
         const text = await response.text();
-        const data = JSON.parse(text);
-        if (data && Array.isArray(data.patterns)) {
+        const parsed = parseGasResponseJson(text, response.ok, response.status);
+        if (parsed.ok && parsed.data && Array.isArray(parsed.data.patterns)) {
           return res.json({
             status: 'ok',
-            patterns: data.patterns,
-            total: data.patterns.length,
+            patterns: parsed.data.patterns,
+            total: parsed.data.patterns.length,
           });
         }
       } catch {
@@ -2022,9 +2127,9 @@ async function startServer() {
    * PIN TIDAK PERNAH dikirim ke browser pada layar login.
    */
   app.get('/api/packers', async (req, res) => {
-    const scriptUrl = typeof req.query.scriptUrl === 'string' ? req.query.scriptUrl.trim() : '';
+    const scriptUrl = getServerGasScriptUrl(req.query.scriptUrl);
 
-    if (scriptUrl && isExternalHttpUrl(scriptUrl)) {
+    if (scriptUrl) {
       try {
         const response = await fetch(scriptUrl, {
           method: 'POST',
@@ -2032,9 +2137,9 @@ async function startServer() {
           body: JSON.stringify({ action: 'getPackers' }),
         });
         const text = await response.text();
-        const data = JSON.parse(text);
-        if (data && Array.isArray(data.packers)) {
-          return res.json({ status: 'ok', packers: data.packers });
+        const parsed = parseGasResponseJson(text, response.ok, response.status);
+        if (parsed.ok && parsed.data && Array.isArray(parsed.data.packers)) {
+          return res.json({ status: 'ok', packers: parsed.data.packers });
         }
       } catch {
         // Fallback ke daftar simulasi lokal
@@ -2068,9 +2173,10 @@ async function startServer() {
       });
     }
 
-    if (scriptUrl && typeof scriptUrl === 'string' && isExternalHttpUrl(scriptUrl.trim())) {
+    const effectiveScriptUrl = getServerGasScriptUrl(scriptUrl);
+    if (effectiveScriptUrl) {
       try {
-        const response = await fetch(scriptUrl.trim(), {
+        const response = await fetch(effectiveScriptUrl, {
           method: 'POST',
           headers: { 'Content-Type': 'text/plain;charset=utf-8' },
           body: JSON.stringify({
@@ -2089,6 +2195,7 @@ async function startServer() {
             peran: role,
             expiresAtMs: data.expiresAt || Date.now() + SESSION_DURATION_MS,
           });
+          persistDbToDisk();
         }
         return res.json(data);
       } catch {
@@ -2252,9 +2359,10 @@ async function startServer() {
     }
 
     let remoteFileId = '';
-    if (scriptUrl && typeof scriptUrl === 'string' && isExternalHttpUrl(scriptUrl.trim())) {
+    const effectiveProfileScriptUrl = getServerGasScriptUrl(scriptUrl);
+    if (effectiveProfileScriptUrl) {
       try {
-        const response = await fetch(scriptUrl.trim(), {
+        const response = await fetch(effectiveProfileScriptUrl, {
           method: 'POST',
           headers: { 'Content-Type': 'text/plain;charset=utf-8' },
           body: JSON.stringify({
@@ -2264,13 +2372,13 @@ async function startServer() {
           }),
         });
         const text = await response.text();
-        const data = JSON.parse(text);
-        if (data && data.status === 'ok' && data.fotoProfilId) {
-          remoteFileId = String(data.fotoProfilId).trim();
-        } else if (data && data.status === 'error') {
+        const parsed = parseGasResponseJson(text, response.ok, response.status);
+        if (parsed.ok && parsed.data && parsed.data.fotoProfilId) {
+          remoteFileId = String(parsed.data.fotoProfilId).trim();
+        } else if (!parsed.ok && parsed.data?.status === 'error') {
           return res.status(502).json({
             status: 'error',
-            message: data.message || 'Gagal menyimpan foto profil ke Google Drive.',
+            message: parsed.errorMessage || 'Gagal menyimpan foto profil ke Google Drive.',
           });
         }
       } catch {
@@ -2862,22 +2970,182 @@ async function startServer() {
   /**
    * Endpoint membaca Data Packing (wajib membawa token sesi aktif; Packer hanya menerima baris miliknya sendiri)
    */
-  app.get('/api/data-packing', (req, res) => {
+  app.get('/api/data-packing', async (req, res) => {
     const auth = verifyRequestToken(req, false);
     if (!auth.valid) {
       return res.status(auth.status).json(auth.body);
     }
+
+    const effectiveScriptUrl = getServerGasScriptUrl(req.query.scriptUrl);
+    if (effectiveScriptUrl) {
+      try {
+        const gasResp = await fetch(effectiveScriptUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify({
+            action: 'getDataPacking',
+            token: auth.session.token,
+          }),
+        });
+        const gasText = await gasResp.text();
+        const parsed = parseGasResponseJson(gasText, gasResp.ok, gasResp.status);
+        if (parsed.ok && parsed.data && Array.isArray(parsed.data.orders)) {
+          const remoteOrders = (parsed.data.orders as Array<Record<string, unknown>>).map((r) => {
+            const nomorOrder = cleanColumnNumber(r.nomorOrder);
+            const nomorResi = cleanColumnNumber(r.nomorResi);
+            return {
+              nomorOrder,
+              nomorResi,
+              namaPacker: String(r.namaPacker ?? '').trim(),
+              tanggalPacking: String(r.tanggalPacking ?? '').trim(),
+              jamPacking: normalizeServerTimeHHMM(r.jamPacking),
+              linkVideo: String(r.linkVideo ?? '').trim(),
+              perangkat: String(r.perangkat ?? '').trim(),
+              sumber: detectOrderSource(nomorOrder, nomorResi),
+            };
+          });
+
+          if (auth.session.peran === 'Admin') {
+            serverDataPackingRows.length = 0;
+            serverDataPackingRows.push(...remoteOrders);
+            persistDbToDisk();
+          }
+
+          if (Array.isArray(parsed.data.patterns) && parsed.data.patterns.length > 0) {
+            serverPolaNomorRows.length = 0;
+            for (const p of parsed.data.patterns as ServerPolaNomorRow[]) {
+              serverPolaNomorRows.push(p);
+            }
+          }
+          if (Array.isArray(parsed.data.devices) && parsed.data.devices.length > 0) {
+            serverDaftarPerangkat.length = 0;
+            for (const d of parsed.data.devices as ServerDaftarPerangkatRow[]) {
+              serverDaftarPerangkat.push(d);
+            }
+          }
+
+          return res.json({
+            status: 'ok',
+            source: 'gas',
+            role: auth.session.peran,
+            orders: remoteOrders,
+            total: remoteOrders.length,
+            patterns:
+              Array.isArray(parsed.data.patterns) && parsed.data.patterns.length > 0
+                ? parsed.data.patterns
+                : serverPolaNomorRows,
+            devices:
+              Array.isArray(parsed.data.devices) && parsed.data.devices.length > 0
+                ? parsed.data.devices
+                : serverDaftarPerangkat,
+          });
+        }
+      } catch {
+        // Gunakan cache server lokal jika Apps Script sedang tidak terjangkau
+      }
+    }
+
     const visibleOrders = filterServerOrdersBySession(
       serverDataPackingRows,
       auth.session
     );
     return res.json({
       status: 'ok',
+      source: 'local',
       role: auth.session.peran,
       orders: visibleOrders,
       total: visibleOrders.length,
       patterns: serverPolaNomorRows,
       devices: serverDaftarPerangkat,
+    });
+  });
+
+  /**
+   * Catat baris scan ke Data Packing & Google Spreadsheet secara realtime segera setelah scan dimulai
+   */
+  app.post('/api/data-packing/record-scan', async (req, res) => {
+    const auth = verifyRequestToken(req, false);
+    if (!auth.valid) {
+      return res.status(auth.status).json(auth.body);
+    }
+
+    const {
+      scriptUrl,
+      nomorOrder,
+      nomorResi,
+      scannedCode,
+      namaPacker,
+      tanggalPacking,
+      jamPacking,
+      perangkat,
+      isManualInput,
+    } = req.body || {};
+
+    const cleanOrder = cleanColumnNumber(nomorOrder);
+    const cleanResi = cleanColumnNumber(nomorResi);
+    if (!cleanOrder && !cleanResi) {
+      return res.status(400).json({
+        status: 'error',
+        message: 'Nomor Order atau Nomor Resi tidak ditemukan.',
+      });
+    }
+
+    const { tanggalDDMMYYYY, jamHHMM } = getWibDateAndTime();
+    const effectivePacker = String(namaPacker || auth.session.nama || '').trim();
+    const effectiveTanggal = String(tanggalPacking || tanggalDDMMYYYY).trim();
+    const effectiveJam = normalizeServerTimeHHMM(jamPacking) || jamHHMM;
+    const effectivePerangkat = String(perangkat ?? '').trim();
+
+    await withServerScriptLock(() => {
+      upsertServerDataPackingRow({
+        nomorOrder: cleanOrder,
+        nomorResi: cleanResi,
+        scannedCode: cleanColumnNumber(scannedCode),
+        namaPacker: effectivePacker,
+        tanggalPacking: effectiveTanggal,
+        jamPacking: effectiveJam,
+        linkVideo: '',
+        perangkat: effectivePerangkat,
+        isManualInput: Boolean(isManualInput),
+        preserveExistingLinkIfEmpty: true,
+      });
+      broadcastRealtimeSync('scan_started');
+    });
+
+    const effectiveScriptUrl = getServerGasScriptUrl(scriptUrl);
+    let syncedToGas = false;
+    if (effectiveScriptUrl) {
+      try {
+        const gasResp = await fetch(effectiveScriptUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify({
+            action: 'recordScanStarted',
+            token: auth.session.token,
+            scanMetadata: {
+              nomorOrder: cleanOrder,
+              nomorResi: cleanResi,
+              scannedCode: cleanColumnNumber(scannedCode) || cleanOrder || cleanResi,
+              namaPacker: effectivePacker,
+              tanggalPackingStarted: effectiveTanggal,
+              jamPackingStarted: effectiveJam,
+              perangkat: effectivePerangkat,
+              isManualInput: Boolean(isManualInput),
+            },
+          }),
+        });
+        const gasText = await gasResp.text();
+        const parsed = parseGasResponseJson(gasText, gasResp.ok, gasResp.status);
+        syncedToGas = parsed.ok;
+      } catch {
+        // Tetap tercatat di server lokal & akan dilengkapi saat upload video selesai
+      }
+    }
+
+    return res.json({
+      status: 'ok',
+      syncedToGas,
+      orders: filterServerOrdersBySession(serverDataPackingRows, auth.session),
     });
   });
 
@@ -2966,37 +3234,39 @@ async function startServer() {
    * Simpan atau koreksi ("Tukar jenis") baris di "Data Packing" (7 Kolom):
    * Kolom yang tidak diketahui selalu dibiarkan KOSONG ("").
    */
-  app.post('/api/data-packing/classify-unlisted', (req, res) => {
-    return withServerScriptLock(() => {
-      const {
-        nomorOrder,
-        nomorResi,
-        scannedCode,
-        namaPacker,
-        tanggalPacking,
-        jamPacking,
-        linkVideo,
-        perangkat,
-        swapColumns,
-      } = req.body || {};
-      const cleanOrder = cleanColumnNumber(nomorOrder);
-      const cleanResi = cleanColumnNumber(nomorResi);
-      const cleanScan = cleanColumnNumber(scannedCode);
-      const cleanPacker = String(namaPacker || '').trim();
-      const cleanTanggal = String(
-        tanggalPacking || getWibDateAndTime().tanggalDDMMYYYY
-      ).trim();
-      const cleanJam = normalizeServerTimeHHMM(jamPacking);
-      const cleanLink = String(linkVideo || '').trim();
-      const cleanPerangkat = String(perangkat ?? '').trim();
+  app.post('/api/data-packing/classify-unlisted', async (req, res) => {
+    const {
+      scriptUrl,
+      nomorOrder,
+      nomorResi,
+      scannedCode,
+      namaPacker,
+      tanggalPacking,
+      jamPacking,
+      linkVideo,
+      perangkat,
+      swapColumns,
+    } = req.body || {};
 
-      if (!cleanOrder && !cleanResi) {
-        return res.status(400).json({
-          status: 'error',
-          message: 'Nomor Order atau Nomor Resi wajib dipilih sebelum disimpan.',
-        });
-      }
+    const cleanOrder = cleanColumnNumber(nomorOrder);
+    const cleanResi = cleanColumnNumber(nomorResi);
+    const cleanScan = cleanColumnNumber(scannedCode);
+    const cleanPacker = String(namaPacker || '').trim();
+    const cleanTanggal = String(
+      tanggalPacking || getWibDateAndTime().tanggalDDMMYYYY
+    ).trim();
+    const cleanJam = normalizeServerTimeHHMM(jamPacking);
+    const cleanLink = String(linkVideo || '').trim();
+    const cleanPerangkat = String(perangkat ?? '').trim();
 
+    if (!cleanOrder && !cleanResi) {
+      return res.status(400).json({
+        status: 'error',
+        message: 'Nomor Order atau Nomor Resi wajib dipilih sebelum disimpan.',
+      });
+    }
+
+    await withServerScriptLock(() => {
       let matched = false;
       for (const row of serverDataPackingRows) {
         const rowOrdLower = row.nomorOrder.trim().toLowerCase();
@@ -3046,12 +3316,38 @@ async function startServer() {
       }
 
       broadcastRealtimeSync('orders_classified');
+    });
 
-      return res.json({
-        status: 'ok',
-        orders: serverDataPackingRows,
-        total: serverDataPackingRows.length,
-      });
+    const effectiveScriptUrl = getServerGasScriptUrl(scriptUrl);
+    if (effectiveScriptUrl) {
+      try {
+        await fetch(effectiveScriptUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify({
+            action: 'classifyDataPacking',
+            classifyData: {
+              nomorOrder: cleanOrder,
+              nomorResi: cleanResi,
+              scannedCode: cleanScan,
+              namaPacker: cleanPacker,
+              tanggalPacking: cleanTanggal,
+              jamPacking: cleanJam,
+              linkVideo: cleanLink,
+              perangkat: cleanPerangkat,
+              swapColumns: Boolean(swapColumns),
+            },
+          }),
+        });
+      } catch {
+        // Tetap tersimpan di server lokal
+      }
+    }
+
+    return res.json({
+      status: 'ok',
+      orders: serverDataPackingRows,
+      total: serverDataPackingRows.length,
     });
   });
   // [AKHIR BAGIAN YANG DIGANTI DI server.ts: Simpan "Jam Packing" di /api/data-packing/modify & /api/data-packing/classify-unlisted]
@@ -3061,11 +3357,37 @@ async function startServer() {
    * - GET /api/pickups: ambil daftar pickup (butuh token sesi valid)
    * - POST /api/pickups/scan: validasi Nomor Resi terhadap Data Packing (linkVideo terisi / bukti lokal) & langsung simpan
    */
-  app.get('/api/pickups', (req, res) => {
+  app.get('/api/pickups', async (req, res) => {
     const auth = verifyRequestToken(req, false);
     if (!auth.valid) {
       return res.status(auth.status).json(auth.body);
     }
+
+    const effectiveScriptUrl = getServerGasScriptUrl(req.query.scriptUrl);
+    if (effectiveScriptUrl) {
+      try {
+        const gasResp = await fetch(effectiveScriptUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify({
+            action: 'getPickups',
+            token: auth.session.token,
+          }),
+        });
+        const gasText = await gasResp.text();
+        const parsed = parseGasResponseJson(gasText, gasResp.ok, gasResp.status);
+        if (parsed.ok && parsed.data && Array.isArray(parsed.data.pickups)) {
+          const remotePickups = parsed.data.pickups as ServerPickupRecord[];
+          const merged = mergePickupRowsInitial(serverPickupRecords, remotePickups);
+          serverPickupRecords.length = 0;
+          serverPickupRecords.push(...merged);
+          persistDbToDisk();
+        }
+      } catch {
+        // Tetap gunakan cache pickup server lokal
+      }
+    }
+
     return res.json({
       status: 'ok',
       pickups: serverPickupRecords,
@@ -3074,21 +3396,24 @@ async function startServer() {
   });
 
   // [AWAL BAGIAN YANG DIGANTI DI server.ts: Endpoint POST /api/pickups/scan Mencari di Nomor Order & Nomor Resi + Deteksi Jenis Nomor Sama dengan Tab Rekam]
-  app.post('/api/pickups/scan', (req, res) => {
+  app.post('/api/pickups/scan', async (req, res) => {
     const auth = verifyRequestToken(req, false);
     if (!auth.valid) {
       return res.status(auth.status).json(auth.body);
     }
 
-    return withServerScriptLock(() => {
+    const scanResult = await withServerScriptLock(() => {
       const rawCode = String(
         req.body?.code ?? req.body?.scannedCode ?? req.body?.nomorResi ?? ''
       ).trim();
       if (!rawCode || rawCode === '-' || rawCode.length > 120) {
-        return res.status(400).json({
-          status: 'error',
-          message: 'Nomor order atau resi pickup tidak valid.',
-        });
+        return {
+          status: 400,
+          body: {
+            status: 'error',
+            message: 'Nomor order atau resi pickup tidak valid.',
+          },
+        };
       }
 
       const perangkat = String(req.body?.perangkat ?? '').trim() || '-';
@@ -3134,62 +3459,106 @@ async function startServer() {
       );
 
       if (evaluation.outcome === 'not_found') {
-        return res.json({
-          status: 'ok',
-          outcome: 'not_found',
-          message: evaluation.message,
-          scannedCode: evaluation.scannedCode,
-          detectedType: evaluation.detectedType,
-          nomorOrder: evaluation.nomorOrder,
-          nomorResi: evaluation.nomorResi,
-          pickups: serverPickupRecords,
-        });
+        return {
+          status: 200,
+          body: {
+            status: 'ok',
+            outcome: 'not_found',
+            message: evaluation.message,
+            scannedCode: evaluation.scannedCode,
+            detectedType: evaluation.detectedType,
+            nomorOrder: evaluation.nomorOrder,
+            nomorResi: evaluation.nomorResi,
+            pickups: serverPickupRecords,
+          },
+        };
       }
 
       if (evaluation.outcome === 'already_picked_up') {
-        return res.json({
-          status: 'ok',
-          outcome: 'already_picked_up',
-          message: evaluation.message,
-          scannedCode: evaluation.scannedCode,
-          detectedType: evaluation.detectedType,
-          nomorOrder: evaluation.nomorOrder,
-          nomorResi: evaluation.nomorResi,
-          existingPickup: evaluation.existingPickup,
-          pickups: serverPickupRecords,
-        });
+        return {
+          status: 200,
+          body: {
+            status: 'ok',
+            outcome: 'already_picked_up',
+            message: evaluation.message,
+            scannedCode: evaluation.scannedCode,
+            detectedType: evaluation.detectedType,
+            nomorOrder: evaluation.nomorOrder,
+            nomorResi: evaluation.nomorResi,
+            existingPickup: evaluation.existingPickup,
+            pickups: serverPickupRecords,
+          },
+        };
       }
 
       if (evaluation.outcome === 'ready_for_instant_recording') {
-        return res.json({
-          status: 'ok',
-          outcome: 'ready_for_instant_recording',
-          message: evaluation.message,
-          scannedCode: evaluation.scannedCode,
-          detectedType: evaluation.detectedType,
-          jenisPickup: 'Instant',
-          nomorOrder: evaluation.nomorOrder,
-          nomorResi: evaluation.nomorResi,
-          pickups: serverPickupRecords,
-        });
+        return {
+          status: 200,
+          body: {
+            status: 'ok',
+            outcome: 'ready_for_instant_recording',
+            message: evaluation.message,
+            scannedCode: evaluation.scannedCode,
+            detectedType: evaluation.detectedType,
+            jenisPickup: 'Instant',
+            nomorOrder: evaluation.nomorOrder,
+            nomorResi: evaluation.nomorResi,
+            pickups: serverPickupRecords,
+          },
+        };
       }
 
       serverPickupRecords.unshift(evaluation.pickupRecord);
       broadcastRealtimeSync('pickup_reguler_added');
 
-      return res.json({
-        status: 'ok',
-        outcome: 'success',
-        message: evaluation.message,
-        scannedCode: evaluation.scannedCode,
-        detectedType: evaluation.detectedType,
-        jenisPickup: 'Reguler',
-        nomorOrder: evaluation.nomorOrder,
-        nomorResi: evaluation.nomorResi,
-        pickupRecord: evaluation.pickupRecord,
-        pickups: serverPickupRecords,
-      });
+      return {
+        status: 200,
+        savedPickup: evaluation.pickupRecord,
+        body: {
+          status: 'ok',
+          outcome: 'success',
+          message: evaluation.message,
+          scannedCode: evaluation.scannedCode,
+          detectedType: evaluation.detectedType,
+          jenisPickup: 'Reguler',
+          nomorOrder: evaluation.nomorOrder,
+          nomorResi: evaluation.nomorResi,
+          pickupRecord: evaluation.pickupRecord,
+          pickups: serverPickupRecords,
+        },
+      };
     });
+
+    if (scanResult.savedPickup) {
+      const effectiveScriptUrl = getServerGasScriptUrl(req.body?.scriptUrl);
+      if (effectiveScriptUrl) {
+        try {
+          await fetch(effectiveScriptUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+            body: JSON.stringify({
+              action: 'recordPickup',
+              token: auth.session.token,
+              pickupData: {
+                id: scanResult.savedPickup.id,
+                nomorOrder: scanResult.savedPickup.nomorOrder,
+                nomorResi: scanResult.savedPickup.nomorResi,
+                jenisPickup: 'Reguler',
+                namaPetugas: scanResult.savedPickup.namaPetugas,
+                tanggalPickup: scanResult.savedPickup.tanggalPickup,
+                jamPickup: scanResult.savedPickup.jamPickup,
+                perangkat: scanResult.savedPickup.perangkat,
+                linkVideo: '',
+              },
+            }),
+          });
+        } catch {
+          // Tetap tersimpan di server lokal
+        }
+      }
+    }
+
+    return res.status(scanResult.status).json(scanResult.body);
   });
 
   /**
@@ -3274,7 +3643,7 @@ async function startServer() {
         }
       }
 
-      return await withServerScriptLock(() => {
+      return await withServerScriptLock(async () => {
         const targetOrdersLower = extractNormalizedCodeTokens(cleanOrder).map((t) =>
           t.toLowerCase()
         );
@@ -3356,6 +3725,47 @@ async function startServer() {
           fileName: resolvedFileName,
           videoUrl: savedVideoPath ? `/api/pickups/video/${recordId}` : '',
         });
+
+        const effectiveScriptUrl = getServerGasScriptUrl(req.body?.scriptUrl);
+        if (effectiveScriptUrl) {
+          try {
+            let pickupVideoBase64 = '';
+            if (savedVideoPath && fs.existsSync(savedVideoPath)) {
+              const stat = fs.statSync(savedVideoPath);
+              if (stat.size <= 30 * 1024 * 1024) {
+                pickupVideoBase64 = (await fs.promises.readFile(savedVideoPath)).toString('base64');
+              }
+            }
+            const gasResp = await fetch(effectiveScriptUrl, {
+              method: 'POST',
+              headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+              body: JSON.stringify({
+                action: 'recordPickup',
+                token: auth.session.token,
+                pickupData: {
+                  id: pickupRecord.id,
+                  nomorOrder: pickupRecord.nomorOrder,
+                  nomorResi: pickupRecord.nomorResi,
+                  jenisPickup: 'Instant',
+                  namaPetugas: pickupRecord.namaPetugas,
+                  tanggalPickup: pickupRecord.tanggalPickup,
+                  jamPickup: pickupRecord.jamPickup,
+                  perangkat: pickupRecord.perangkat,
+                  fileName: resolvedFileName,
+                  mimeType: mimeType || 'video/webm',
+                  videoBase64: pickupVideoBase64,
+                },
+              }),
+            });
+            const gasText = await gasResp.text();
+            const parsed = parseGasResponseJson(gasText, gasResp.ok, gasResp.status);
+            if (parsed.ok && parsed.data && typeof parsed.data.fileUrl === 'string' && parsed.data.fileUrl.trim()) {
+              pickupRecord.videoUrl = parsed.data.fileUrl.trim();
+            }
+          } catch {
+            // Tetap simpan lokal bila Drive sedang sibuk
+          }
+        }
 
         serverPickupRecords.unshift(pickupRecord);
         broadcastRealtimeSync('pickup_instant_added');
@@ -3828,11 +4238,9 @@ async function startServer() {
     }
 
     const { scriptUrl } = req.body || {};
-    if (!scriptUrl || typeof scriptUrl !== 'string') {
-      return res.status(400).json({ status: 'error', message: 'URL Google Apps Script belum dikonfigurasi.' });
-    }
+    const effectiveTestUrl = getServerGasScriptUrl(scriptUrl);
 
-    if (!isExternalHttpUrl(scriptUrl.trim())) {
+    if (!effectiveTestUrl) {
       return res.json({
         status: 'ok',
         message:
@@ -3841,22 +4249,23 @@ async function startServer() {
     }
 
     try {
-      const response = await fetch(scriptUrl.trim(), {
+      const response = await fetch(effectiveTestUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'text/plain;charset=utf-8' },
         body: JSON.stringify({ action: 'testConnection', token: auth.session.token }),
       });
       const text = await response.text();
-      let data: unknown;
-      try {
-        data = JSON.parse(text);
-      } catch {
-        data = { status: 'ok', raw: text.slice(0, 300) };
+      const parsed = parseGasResponseJson(text, response.ok, response.status);
+      if (!parsed.ok) {
+        return res.status(502).json({
+          status: 'error',
+          message: parsed.errorMessage || 'Gagal menghubungi Google Apps Script.',
+        });
       }
       return res.json({
         status: 'ok',
         message: 'Koneksi ke Google Sheet & Google Drive berhasil!',
-        data,
+        data: parsed.data,
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Gagal menghubungi Google Apps Script';
@@ -3981,7 +4390,9 @@ async function startServer() {
       totalUploadedBytes = Buffer.byteLength(videoBase64, 'base64');
     }
 
-    if (!scriptUrl || typeof scriptUrl !== 'string' || !isExternalHttpUrl(scriptUrl.trim())) {
+    const effectiveGasUrl = getServerGasScriptUrl(scriptUrl);
+
+    if (!effectiveGasUrl) {
       try {
         return await withServerScriptLock(async () => {
           const simulatedFileId = `drive_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
@@ -4004,80 +4415,22 @@ async function startServer() {
             });
           }
 
-          const targetOrderRaw = cleanColumnNumber(metadata?.nomorOrder);
-          const targetOrdersList = targetOrderRaw
-            .split(',')
-            .map((s) => s.trim().toLowerCase())
-            .filter(Boolean);
-
-          const targetResiClean = cleanColumnNumber(metadata?.nomorResi);
-          const targetResi = targetResiClean.toLowerCase();
-          const targetScan = cleanColumnNumber(metadata?.scannedCode).toLowerCase();
-          const packerStarted = String(metadata?.namaPacker || '').trim();
-          const perangkatStarted = String(metadata?.perangkat ?? '').trim();
-          const { tanggalDDMMYYYY, jamHHMM } = getWibDateAndTime();
-          const tanggalStarted = String(
-            metadata?.tanggalPackingStarted || tanggalDDMMYYYY
-          ).trim();
-          const jamStarted =
-            normalizeServerTimeHHMM(
-              metadata?.jamPackingStarted || metadata?.jamMulai
-            ) || jamHHMM;
-
-          let matchedCount = 0;
-          const oldLinksFound: string[] = [];
-
-          for (const row of serverDataPackingRows) {
-            const rowOrder = row.nomorOrder.trim().toLowerCase();
-            const rowResi = row.nomorResi.trim().toLowerCase();
-            const isMatch =
-              (targetOrdersList.length > 0 &&
-                (targetOrdersList.includes(rowOrder) || targetOrdersList.includes(rowResi))) ||
-              (targetResi && (rowResi === targetResi || rowOrder === targetResi)) ||
-              (!metadata?.isManualInput &&
-                targetScan &&
-                (rowOrder === targetScan || rowResi === targetScan));
-
-            if (isMatch) {
-              if (row.linkVideo && !oldLinksFound.includes(row.linkVideo)) {
-                oldLinksFound.push(row.linkVideo);
-              }
-              if (!row.nomorOrder && targetOrdersList.length === 1) {
-                row.nomorOrder = targetOrderRaw;
-              }
-              if (!row.nomorResi && targetResiClean) {
-                row.nomorResi = targetResiClean;
-              }
-              row.namaPacker = packerStarted;
-              row.tanggalPacking = tanggalStarted;
-              row.jamPacking = jamStarted;
-              row.linkVideo = fileUrl;
-              row.perangkat = perangkatStarted;
-              row.sumber = detectOrderSource(row.nomorOrder, row.nomorResi);
-              matchedCount++;
-            }
-          }
+          const { matchedCount, appendedNewRow, oldLinksFound } = upsertServerDataPackingRow({
+            nomorOrder: metadata?.nomorOrder,
+            nomorResi: metadata?.nomorResi,
+            scannedCode: metadata?.scannedCode,
+            namaPacker: metadata?.namaPacker,
+            tanggalPacking: metadata?.tanggalPackingStarted,
+            jamPacking: metadata?.jamPackingStarted || metadata?.jamMulai,
+            linkVideo: fileUrl,
+            perangkat: metadata?.perangkat,
+            isManualInput: Boolean(metadata?.isManualInput),
+          });
 
           const previousVideoUrl =
             oldLinksFound.length > 0
               ? oldLinksFound.join(', ')
               : String(metadata?.previousVideoUrl || '').trim();
-
-          let appendedNewRow = false;
-          if (matchedCount === 0 && (targetOrderRaw || targetResiClean)) {
-            serverDataPackingRows.push({
-              nomorOrder: targetOrderRaw,
-              nomorResi: targetResiClean,
-              namaPacker: packerStarted,
-              tanggalPacking: tanggalStarted,
-              jamPacking: jamStarted,
-              linkVideo: fileUrl,
-              perangkat: perangkatStarted,
-              sumber: detectOrderSource(targetOrderRaw, targetResiClean),
-            });
-            matchedCount = 1;
-            appendedNewRow = true;
-          }
 
           broadcastRealtimeSync('recording_uploaded');
 
@@ -4101,6 +4454,24 @@ async function startServer() {
       }
     }
 
+    const syncUploadedRowToServerCache = async (finalFileUrl: string) => {
+      if (metadata?.awaitingTypeSelection) return;
+      await withServerScriptLock(() => {
+        upsertServerDataPackingRow({
+          nomorOrder: metadata?.nomorOrder,
+          nomorResi: metadata?.nomorResi,
+          scannedCode: metadata?.scannedCode,
+          namaPacker: metadata?.namaPacker,
+          tanggalPacking: metadata?.tanggalPackingStarted,
+          jamPacking: metadata?.jamPackingStarted || metadata?.jamMulai,
+          linkVideo: finalFileUrl,
+          perangkat: metadata?.perangkat,
+          isManualInput: Boolean(metadata?.isManualInput),
+        });
+        broadcastRealtimeSync('recording_uploaded');
+      });
+    };
+
     try {
       const targetMimeType =
         typeof mimeType === 'string' && mimeType.trim()
@@ -4110,7 +4481,7 @@ async function startServer() {
             : 'video/webm';
 
       if (hasChunkedUpload) {
-        const initResp = await fetch(scriptUrl.trim(), {
+        const initResp = await fetch(effectiveGasUrl, {
           method: 'POST',
           headers: { 'Content-Type': 'text/plain;charset=utf-8' },
           body: JSON.stringify({
@@ -4121,17 +4492,15 @@ async function startServer() {
           }),
         });
         const initText = await initResp.text();
-        let initParsed: Record<string, unknown> = {};
-        try {
-          initParsed = JSON.parse(initText);
-        } catch {
-          initParsed = {};
-        }
+        const initResult = parseGasResponseJson(initText, initResp.ok, initResp.status);
+        const initParsed = initResult.data || {};
 
         const resumableUploadUrl =
-          typeof initParsed.uploadUrl === 'string' ? initParsed.uploadUrl : '';
+          initResult.ok && typeof initParsed.uploadUrl === 'string'
+            ? initParsed.uploadUrl
+            : '';
 
-        if (initParsed.status === 'ok' && resumableUploadUrl) {
+        if (resumableUploadUrl) {
           let offset = 0;
           let driveResultData: Record<string, unknown> = {};
 
@@ -4172,7 +4541,7 @@ async function startServer() {
             ? `https://drive.google.com/file/d/${uploadedFileId}/view?usp=drivesdk`
             : '';
 
-          const finalizeResp = await fetch(scriptUrl.trim(), {
+          const finalizeResp = await fetch(effectiveGasUrl, {
             method: 'POST',
             headers: { 'Content-Type': 'text/plain;charset=utf-8' },
             body: JSON.stringify({
@@ -4184,26 +4553,31 @@ async function startServer() {
             }),
           });
           const finalizeText = await finalizeResp.text();
-          let finalizeParsed: Record<string, unknown> = {};
-          try {
-            finalizeParsed = JSON.parse(finalizeText);
-          } catch {
-            finalizeParsed = { status: finalizeResp.ok ? 'ok' : 'error' };
+          const finalizeResult = parseGasResponseJson(
+            finalizeText,
+            finalizeResp.ok,
+            finalizeResp.status
+          );
+          if (!finalizeResult.ok) {
+            return res.status(502).json({
+              status: 'error',
+              message:
+                finalizeResult.errorMessage ||
+                'Gagal mencatat hasil upload video ke Google Spreadsheet.',
+            });
           }
 
-          if (finalizeParsed.status === 'error') {
-            return res.status(500).json(finalizeParsed);
-          }
+          const finalizeParsed = finalizeResult.data || {};
+          const resolvedFileUrl =
+            String(finalizeParsed.fileUrl || uploadedFileUrl || '').trim();
+          await syncUploadedRowToServerCache(resolvedFileUrl);
 
           return res.json({
             status: 'ok',
             chunked: true,
             uploadedBytes: totalUploadedBytes,
             fileId: finalizeParsed.fileId || uploadedFileId,
-            fileUrl:
-              finalizeParsed.fileUrl ||
-              uploadedFileUrl ||
-              `https://drive.google.com/drive/search?q=${encodeURIComponent(metadata?.fileName || '')}`,
+            fileUrl: resolvedFileUrl,
             folderPath:
               finalizeParsed.folderPath ||
               initParsed.folderPath ||
@@ -4217,7 +4591,7 @@ async function startServer() {
             chunkPaths.map((p) => fs.promises.readFile(p))
           );
           const mergedBase64 = Buffer.concat(buffers).toString('base64');
-          const fallbackResp = await fetch(scriptUrl.trim(), {
+          const fallbackResp = await fetch(effectiveGasUrl, {
             method: 'POST',
             headers: { 'Content-Type': 'text/plain;charset=utf-8' },
             body: JSON.stringify({
@@ -4228,26 +4602,29 @@ async function startServer() {
             }),
           });
           const fallbackText = await fallbackResp.text();
-          let fallbackParsed: Record<string, unknown>;
-          try {
-            fallbackParsed = JSON.parse(fallbackText);
-          } catch {
-            fallbackParsed = {
-              status: fallbackResp.ok ? 'ok' : 'error',
-              fileUrl: `https://drive.google.com/drive/search?q=${encodeURIComponent(metadata?.fileName || '')}`,
-            };
+          const fallbackResult = parseGasResponseJson(
+            fallbackText,
+            fallbackResp.ok,
+            fallbackResp.status
+          );
+          if (!fallbackResult.ok) {
+            return res.status(502).json({
+              status: 'error',
+              message:
+                fallbackResult.errorMessage ||
+                'Gagal mengunggah video ke Google Drive melalui Apps Script.',
+            });
           }
-          if (fallbackParsed.status === 'error') {
-            return res.status(500).json(fallbackParsed);
-          }
+          const fallbackParsed = fallbackResult.data || {};
+          const resolvedFallbackUrl = String(fallbackParsed.fileUrl || '').trim();
+          await syncUploadedRowToServerCache(resolvedFallbackUrl);
+
           return res.json({
             status: 'ok',
             chunked: true,
             uploadedBytes: totalUploadedBytes,
             fileId: fallbackParsed.fileId || '',
-            fileUrl:
-              fallbackParsed.fileUrl ||
-              `https://drive.google.com/drive/search?q=${encodeURIComponent(metadata?.fileName || '')}`,
+            fileUrl: resolvedFallbackUrl,
             folderPath: fallbackParsed.folderPath || metadata?.driveFolderPath,
             previousVideoUrl: fallbackParsed.previousVideoUrl || '',
           });
@@ -4256,11 +4633,12 @@ async function startServer() {
         return res.status(502).json({
           status: 'error',
           message:
+            initResult.errorMessage ||
             'Skrip Google Apps Script perlu diperbarui ke template terbaru agar mendukung upload video besar (>35 MB) secara bertahap.',
         });
       }
 
-      const response = await fetch(scriptUrl.trim(), {
+      const response = await fetch(effectiveGasUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'text/plain;charset=utf-8' },
         body: JSON.stringify({
@@ -4272,26 +4650,24 @@ async function startServer() {
       });
 
       const text = await response.text();
-      let parsed: Record<string, unknown>;
-      try {
-        parsed = JSON.parse(text);
-      } catch {
-        parsed = {
-          status: response.ok ? 'ok' : 'error',
-          fileUrl: `https://drive.google.com/drive/search?q=${encodeURIComponent(metadata?.fileName || '')}`,
-          rawResponse: text.slice(0, 200),
-        };
+      const parsedResult = parseGasResponseJson(text, response.ok, response.status);
+      if (!parsedResult.ok) {
+        return res.status(502).json({
+          status: 'error',
+          message:
+            parsedResult.errorMessage ||
+            'Gagal mengunggah video ke Google Drive & Spreadsheet.',
+        });
       }
 
-      if (parsed.status === 'error') {
-        return res.status(500).json(parsed);
-      }
+      const parsed = parsedResult.data || {};
+      const resolvedFileUrl = String(parsed.fileUrl || '').trim();
+      await syncUploadedRowToServerCache(resolvedFileUrl);
+
       return res.json({
         status: 'ok',
         fileId: parsed.fileId || '',
-        fileUrl:
-          parsed.fileUrl ||
-          `https://drive.google.com/drive/search?q=${encodeURIComponent(metadata?.fileName || '')}`,
+        fileUrl: resolvedFileUrl,
         folderPath: parsed.folderPath || metadata?.driveFolderPath,
         previousVideoUrl: parsed.previousVideoUrl || '',
       });

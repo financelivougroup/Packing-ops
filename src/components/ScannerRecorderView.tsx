@@ -105,6 +105,11 @@ interface ScannerRecorderViewProps {
   polaRows?: PolaNomorRow[];
   onRefreshOrderRows: () => Promise<OrderRow[]>;
   recordings: RecordingRecord[];
+  onRecordingStarted?: (
+    matchedOrder: MatchedOrder,
+    startedAtDate: Date,
+    startedDeviceName: string
+  ) => void;
   onRecordingFinished: (
     matchedOrder: MatchedOrder,
     durationSeconds: number,
@@ -141,6 +146,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
   polaRows = DEFAULT_POLA_NOMOR_ROWS,
   onRefreshOrderRows,
   recordings,
+  onRecordingStarted,
   onRecordingFinished,
   onRecordingCancelled,
   onUpdateManualRecord,
@@ -1043,6 +1049,12 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
       isRecordingRef.current = true;
       setIsRecording(true);
 
+      onRecordingStarted?.(
+        matched,
+        recordingStartDateRef.current,
+        recordingStartDeviceNameRef.current
+      );
+
       playSoundFeedback('start', isSoundActive);
       triggerFlash('green');
 
@@ -1157,6 +1169,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
       settings.deviceName,
       settings.maxDurationMinutes,
       settings.videoResolution,
+      onRecordingStarted,
       finishRecordingAndSave,
       triggerFlash,
       prepareLandscapeRecordingStream,
