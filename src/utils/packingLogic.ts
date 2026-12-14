@@ -2198,7 +2198,7 @@ export function classifyCameraStartupError(
   };
 }
 
-export const DEFAULT_UPLOAD_CHUNK_BYTES = 1_500_000; // ~1.5 MB biner per bagian (~2 MB base64)
+export const DEFAULT_UPLOAD_CHUNK_BYTES = 6 * 256 * 1024; // 1.5 MiB (1,572,864 byte) — kelipatan pas 256 KiB sesuai syarat Google Drive Resumable Upload
 
 /**
  * Menghitung jumlah bagian (chunk) untuk upload video panjang secara bertahap.

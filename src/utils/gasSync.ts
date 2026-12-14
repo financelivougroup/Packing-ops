@@ -242,3 +242,67 @@ export function selectRetryableRecordings(
     return false;
   });
 }
+
+/**
+ * Google Drive Resumable Upload API mewajibkan setiap chunk non-akhir berukuran
+ * kelipatan tepat 256 KiB (262.144 byte), jika tidak Drive menolak dengan HTTP 400.
+ */
+export const DRIVE_RESUMABLE_CHUNK_GRANULARITY = 256 * 1024; // 262,144 bytes
+export const DEFAULT_DRIVE_RESUMABLE_CHUNK_BYTES =
+  8 * DRIVE_RESUMABLE_CHUNK_GRANULARITY; // 2 MiB (2,097,152 bytes)
+
+/**
+ * Membersihkan parameter `;codecs=...` dari MIME type MediaRecorder (khususnya iOS Safari)
+ * agar diterima dengan mulus oleh Google Drive Resumable Upload API dan Apps Script Blob.
+ */
+export function sanitizeVideoMimeType(
+  rawMime?: unknown,
+  fileName?: unknown
+): string {
+  const base =
+    typeof rawMime === 'string'
+      ? rawMime.split(';')[0].trim().toLowerCase()
+      : '';
+  if (
+    base === 'video/mp4' ||
+    base === 'video/webm' ||
+    base === 'video/quicktime' ||
+    base === 'video/3gpp' ||
+    base === 'video/x-matroska'
+  ) {
+    return base;
+  }
+  const cleanName = typeof fileName === 'string' ? fileName.trim().toLowerCase() : '';
+  if (cleanName.endsWith('.mp4') || cleanName.endsWith('.mov')) {
+    return 'video/mp4';
+  }
+  if (cleanName.endsWith('.webm')) {
+    return 'video/webm';
+  }
+  return 'video/mp4';
+}
+
+/**
+ * Membagi ukuran file total menjadi rentang byte inklusif `{ start, end }`
+ * di mana setiap rentang non-akhir PASTI merupakan kelipatan 256 KiB (262.144 byte).
+ */
+export function buildAlignedByteRanges(
+  totalBytes: number,
+  requestedChunkBytes: number = DEFAULT_DRIVE_RESUMABLE_CHUNK_BYTES
+): Array<{ start: number; end: number }> {
+  if (!Number.isFinite(totalBytes) || totalBytes <= 0) return [];
+  const total = Math.floor(totalBytes);
+  const alignedChunk = Math.max(
+    DRIVE_RESUMABLE_CHUNK_GRANULARITY,
+    Math.floor(requestedChunkBytes / DRIVE_RESUMABLE_CHUNK_GRANULARITY) *
+      DRIVE_RESUMABLE_CHUNK_GRANULARITY
+  );
+  const ranges: Array<{ start: number; end: number }> = [];
+  let offset = 0;
+  while (offset < total) {
+    const end = Math.min(total - 1, offset + alignedChunk - 1);
+    ranges.push({ start: offset, end });
+    offset = end + 1;
+  }
+  return ranges;
+}

@@ -80,6 +80,35 @@ export async function googleSignIn(): Promise<{
       user: toUserSummary(result.user),
       accessToken: cachedAccessToken,
     };
+  } catch (err) {
+    const code =
+      typeof err === 'object' && err !== null && 'code' in err
+        ? String((err as { code?: unknown }).code || '')
+        : '';
+    const rawMsg = err instanceof Error ? err.message : String(err || '');
+    if (
+      code === 'auth/unauthorized-domain' ||
+      rawMsg.includes('auth/unauthorized-domain')
+    ) {
+      throw new Error(
+        'Domain ini belum didaftarkan di Firebase Auth. Jika Anda sudah menghubungkan Google Apps Script, Anda TIDAK perlu Sign in with Google — video Drive dan Google Sheet sudah tersinkron otomatis.'
+      );
+    }
+    if (
+      code === 'auth/popup-blocked' ||
+      rawMsg.includes('auth/popup-blocked')
+    ) {
+      throw new Error(
+        'Pop-up login Google diblokir oleh browser. Izinkan pop-up di pengaturan browser atau gunakan sinkronisasi otomatis via Google Apps Script.'
+      );
+    }
+    if (
+      code === 'auth/popup-closed-by-user' ||
+      rawMsg.includes('auth/popup-closed-by-user')
+    ) {
+      throw new Error('Login Google dibatalkan sebelum selesai.');
+    }
+    throw err;
   } finally {
     isSigningIn = false;
   }

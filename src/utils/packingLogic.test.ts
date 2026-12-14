@@ -759,9 +759,10 @@ describe('PackBukti - Ketentuan Label Shopee & Deteksi Otomatis Pola Nomor', () 
     assert.ok(inAppErr.title.includes('Buka di Safari'));
 
     // 5. Perhitungan jumlah bagian (chunk) upload untuk rekaman 10 menit (~135 MB)
+    assert.equal(DEFAULT_UPLOAD_CHUNK_BYTES % (256 * 1024), 0);
     assert.equal(computeUploadChunksCount(0, DEFAULT_UPLOAD_CHUNK_BYTES), 0);
     assert.equal(computeUploadChunksCount(1_500_000, DEFAULT_UPLOAD_CHUNK_BYTES), 1);
-    assert.equal(computeUploadChunksCount(135_000_000, DEFAULT_UPLOAD_CHUNK_BYTES), 90);
+    assert.equal(computeUploadChunksCount(135_000_000, DEFAULT_UPLOAD_CHUNK_BYTES), Math.ceil(135_000_000 / DEFAULT_UPLOAD_CHUNK_BYTES));
   });
 
   it('List paket berhasil menggabungkan recordings & Data Packing, bebas duplikat, menghormati peran Admin vs Packer, dan urut terbaru di atas', () => {

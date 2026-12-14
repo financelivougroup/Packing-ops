@@ -56,6 +56,7 @@ import {
   getAvatarInitials,
   getConsistentAvatarColor,
 } from '../utils/packingLogic';
+import { isExternalGasUrl } from '../utils/gasSync';
 import {
   GOOGLE_APPS_SCRIPT_CODE,
   downloadTemplateCsv,
@@ -259,6 +260,7 @@ export const SetupGuideAndGASView: React.FC<SetupGuideAndGASViewProps> = ({
   const [connectionState, setConnectionState] = useState<{
     loading: boolean;
     connected: boolean;
+    message?: string;
   }>({
     loading: false,
     connected: Boolean(configuredUrl && configuredUrl.trim()),
@@ -760,14 +762,22 @@ export const SetupGuideAndGASView: React.FC<SetupGuideAndGASViewProps> = ({
         }),
       });
       const data = await res.json();
+      const ok = Boolean(res.ok && data && data.status === 'ok');
       setConnectionState({
         loading: false,
-        connected: Boolean(res.ok && data && data.status === 'ok'),
+        connected: ok,
+        message:
+          typeof data?.message === 'string' && data.message.trim()
+            ? data.message.trim()
+            : ok
+              ? 'Koneksi Google Drive & Spreadsheet aktif!'
+              : 'Gagal menghubungkan ke Google Apps Script.',
       });
     } catch {
       setConnectionState({
         loading: false,
         connected: false,
+        message: 'Gagal menghubungi server uji koneksi. Periksa koneksi internet.',
       });
     }
   };
@@ -1804,6 +1814,9 @@ export const SetupGuideAndGASView: React.FC<SetupGuideAndGASViewProps> = ({
             sessionToken={sessionToken}
             sheetInfo={effectiveSheetInfo}
             onSheetInfoChange={handleSheetInfoUpdate}
+            hasExternalGas={isExternalGasUrl(configuredUrl)}
+            gasConnectionState={connectionState}
+            onTestGasConnection={handleTestWebAppConnection}
             onDataSynced={async () => {
               await onRefreshOrderRows();
               await onRefreshDevices();
@@ -2053,7 +2066,8 @@ export const SetupGuideAndGASView: React.FC<SetupGuideAndGASViewProps> = ({
               >
                 <span
                   className={`w-2 h-2 rounded-full ${
-                    effectiveSheetInfo?.realtimeActive
+                    effectiveSheetInfo?.realtimeActive ||
+                    isExternalGasUrl(configuredUrl)
                       ? 'bg-emerald-400'
                       : effectiveSheetInfo?.connected
                         ? 'bg-amber-400'
@@ -2063,9 +2077,11 @@ export const SetupGuideAndGASView: React.FC<SetupGuideAndGASViewProps> = ({
                 <span>
                   {effectiveSheetInfo?.realtimeActive
                     ? 'Aktif'
-                    : effectiveSheetInfo?.connected
-                      ? 'Masuk ulang'
-                      : 'Belum terhubung'}
+                    : isExternalGasUrl(configuredUrl)
+                      ? 'Aktif (Apps Script)'
+                      : effectiveSheetInfo?.connected
+                        ? 'Masuk ulang'
+                        : 'Belum terhubung'}
                 </span>
               </span>
               <span className="text-slate-500 text-lg leading-none">›</span>

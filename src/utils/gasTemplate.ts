@@ -171,6 +171,10 @@ function doPost(e) {
       return verifyPackerPinWithLockout(ss, payload.nama, payload.pin);
     }
 
+    if (action === "registerPacker") {
+      return registerPackerSelfService(ss, payload.nama, payload.pin);
+    }
+
     if (action === "testConnection") {
       const auth = validateSessionToken(token, true); // Khusus Admin
       if (!auth.valid) {
@@ -324,7 +328,7 @@ function doPost(e) {
     // [AWAL BAGIAN YANG DIGANTI DI Google Apps Script: Dukungan Upload Resumable Google Drive untuk Video Panjang (Hingga 10 Menit)]
     if (action === "initResumableDriveUpload") {
       const metaInit = payload.metadata || {};
-      const mimeInit = payload.mimeType || "video/mp4";
+      const mimeInit = String(payload.mimeType || "video/mp4").split(";")[0].trim() || "video/mp4";
       const totalBytesInit = Number(payload.totalBytes || 0);
       const rootFolderInit = getOrCreateRootFolder();
       const dateFolderNameInit = metaInit.dateFolder || metaInit.tanggal || Utilities.formatDate(new Date(), "Asia/Jakarta", "yyyy-MM-dd");
@@ -432,7 +436,7 @@ function doPost(e) {
     // Upload dari antrean tertunda tetap berjalan dan TIDAK bergantung pada masa berlaku token
     const meta = payload.metadata || {};
     const base64Video = payload.videoBase64 || "";
-    const mimeType = payload.mimeType || "video/mp4";
+    const mimeType = String(payload.mimeType || "video/mp4").split(";")[0].trim() || "video/mp4";
 
     let fileUrl = meta.driveFileUrl || "";
     let fileId = "";
@@ -1464,6 +1468,88 @@ function addPackerByAdmin(ss, actorAdminName, rawNama, rawPin, rawPeran) {
 }
 
 /**
+ * Pendaftaran mandiri anggota baru dari layar awal (Nama + PIN 6 digit).
+ * KEAMANAN: Peran SELALU ditetapkan "Packer" di sisi server (tidak pernah menerima peran dari input).
+ * PIN disimpan sebagai teks "@" agar 0 di depan tidak hilang dan TIDAK PERNAH dicatat di log.
+ */
+function registerPackerSelfService(ss, rawNama, rawPin) {
+  var lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    var cleanNama = String(rawNama || "").trim();
+    if (cleanNama.length < 2 || cleanNama.length > 30) {
+      return jsonResponse({ status: "error", success: false, message: "Nama anggota harus 2 sampai 30 karakter." });
+    }
+
+    var pinCheck = validatePin6DigitsInGas(rawPin);
+    if (!pinCheck.valid) {
+      return jsonResponse({ status: "error", success: false, message: pinCheck.message });
+    }
+
+    var sheetPacker = ss.getSheetByName(TAB_DAFTAR_PACKER);
+    var data = sheetPacker.getDataRange().getValues();
+    var cols = resolveDaftarPackerColumns(data[0]);
+    var lower = cleanNama.toLowerCase();
+
+    for (var i = 1; i < data.length; i++) {
+      var existingNama = String(data[i][cols.nama - 1] || "").trim();
+      if (existingNama.toLowerCase() === lower) {
+        return jsonResponse({ status: "error", success: false, message: 'Nama anggota "' + cleanNama + '" sudah terdaftar. Gunakan nama lain atau masuk dengan akun tersebut.' });
+      }
+    }
+
+    var peran = "Packer";
+    var nowMs = Date.now();
+    var nowWib = Utilities.formatDate(new Date(nowMs), "Asia/Jakarta", "dd/MM/yyyy HH:mm");
+    var nextRow = sheetPacker.getLastRow() + 1;
+
+    sheetPacker.getRange(nextRow, cols.nama).setNumberFormat("@").setValue(cleanNama);
+    sheetPacker.getRange(nextRow, cols.pin).setNumberFormat("@").setValue(pinCheck.cleanPin);
+    sheetPacker.getRange(nextRow, cols.peran).setValue(peran);
+    sheetPacker.getRange(nextRow, cols.status).setValue("Aktif");
+    sheetPacker.getRange(nextRow, cols.tanggal).setNumberFormat("@").setValue(nowWib);
+    sheetPacker.getRange(nextRow, cols.gagal).setValue(0);
+    sheetPacker.getRange(nextRow, cols.terkunci).setValue("");
+    sheetPacker.getRange(nextRow, cols.fotoProfil).setNumberFormat("@").setValue("");
+
+    var token = Utilities.getUuid() + "_" + Math.random().toString(36).slice(2, 10);
+    var expiresAt = nowMs + SESSION_DURATION_MS;
+    PropertiesService.getScriptProperties().setProperty("SESSION_" + token, JSON.stringify({
+      nama: cleanNama,
+      peran: peran,
+      expiresAt: expiresAt
+    }));
+
+    writeLogKejadian(
+      ss,
+      cleanNama,
+      "Tambah anggota",
+      "-",
+      "-",
+      "Pendaftaran mandiri sebagai Packer (Status: Aktif)"
+    );
+    writeLoginLog(ss, cleanNama, peran, "Berhasil");
+    SpreadsheetApp.flush();
+
+    return jsonResponse({
+      status: "ok",
+      success: true,
+      nama: cleanNama,
+      peran: peran,
+      token: token,
+      expiresAt: expiresAt,
+      fotoProfilId: "",
+      fotoProfilDataUrl: "",
+      onboardingCompleted: false,
+      packers: getActivePackerNamesOnly(ss),
+      message: "Pendaftaran berhasil. Selamat datang, " + cleanNama + "!"
+    });
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/**
  * Ambil PIN 1 anggota khusus saat layar detail anggota dibuka oleh Admin (token Admin sudah terverifikasi).
  * Mencatat "Lihat PIN" di tab "Log Kejadian" TANPA menuliskan isi PIN-nya.
  */
@@ -1939,6 +2025,9 @@ function writeToDataPackingSheet(ss, meta, fileUrl) {
 
     var finalOrder = targetOrderRaw;
     var finalResi = targetResiClean;
+    if (!finalOrder && !finalResi && targetScan) {
+      finalResi = String(meta.scannedCode || "").trim();
+    }
     if (!finalOrder && !finalResi) {
       return { updatedRows: 0, appendedNewRow: false };
     }

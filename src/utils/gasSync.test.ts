@@ -1,10 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildAlignedByteRanges,
   buildScanStartedPayload,
+  DRIVE_RESUMABLE_CHUNK_GRANULARITY,
   isExternalGasUrl,
   parseGasResponseJson,
   resolveEffectiveGasScriptUrl,
+  sanitizeVideoMimeType,
   selectRetryableRecordings,
   upsertOrderRowRealtime,
 } from './gasSync';
@@ -141,4 +144,39 @@ test('selectRetryableRecordings includes pending and failed items respecting ret
     selectRetryableRecordings(list, 5, true).map((r) => r.id),
     ['1', '2', '3']
   );
+});
+
+test('sanitizeVideoMimeType strips iOS/Android codec parameters cleanly', () => {
+  assert.equal(
+    sanitizeVideoMimeType('video/mp4;codecs=avc1.42E01E,mp4a.40.2', 'clip.mp4'),
+    'video/mp4'
+  );
+  assert.equal(
+    sanitizeVideoMimeType('video/webm;codecs=vp8,opus', 'clip.webm'),
+    'video/webm'
+  );
+  assert.equal(sanitizeVideoMimeType('', 'packing_123.mp4'), 'video/mp4');
+  assert.equal(sanitizeVideoMimeType('', 'packing_123.webm'), 'video/webm');
+});
+
+test('buildAlignedByteRanges guarantees every non-final chunk is a multiple of 256 KiB', () => {
+  // 5.2 MB video with unaligned requested chunk size (1,500,000)
+  const totalBytes = 5_200_000;
+  const ranges = buildAlignedByteRanges(totalBytes, 1_500_000);
+  assert.ok(ranges.length >= 2);
+  assert.equal(ranges[0].start, 0);
+  assert.equal(ranges[ranges.length - 1].end, totalBytes - 1);
+
+  for (let i = 0; i < ranges.length; i++) {
+    const r = ranges[i];
+    const len = r.end - r.start + 1;
+    if (i > 0) {
+      assert.equal(r.start, ranges[i - 1].end + 1);
+    }
+    if (i < ranges.length - 1) {
+      assert.equal(len % DRIVE_RESUMABLE_CHUNK_GRANULARITY, 0);
+    } else {
+      assert.ok(len > 0);
+    }
+  }
 });

@@ -30,6 +30,13 @@ interface GoogleSheetSyncPanelProps {
   sheetInfo: GoogleSheetConnectionInfo | null;
   onSheetInfoChange: (info: GoogleSheetConnectionInfo) => void;
   onDataSynced?: () => Promise<unknown> | void;
+  hasExternalGas?: boolean;
+  gasConnectionState?: {
+    loading: boolean;
+    connected: boolean;
+    message?: string;
+  };
+  onTestGasConnection?: () => Promise<void> | void;
 }
 
 type PendingConfirmation =
@@ -66,6 +73,9 @@ export const GoogleSheetSyncPanel: React.FC<GoogleSheetSyncPanelProps> = ({
   sheetInfo,
   onSheetInfoChange,
   onDataSynced,
+  hasExternalGas = false,
+  gasConnectionState,
+  onTestGasConnection,
 }) => {
   const [googleUser, setGoogleUser] = useState<GoogleAuthUserSummary | null>(
     null
@@ -435,7 +445,73 @@ export const GoogleSheetSyncPanel: React.FC<GoogleSheetSyncPanelProps> = ({
         </div>
       )}
 
-      {/* 1. Status Koneksi Aktif (jika sudah terhubung) */}
+      {/* 0. Status Sinkronisasi Otomatis via Google Apps Script (Jika VITE_GOOGLE_SCRIPT_URL Aktif) */}
+      {hasExternalGas && (
+        <div
+          data-testid="gas-realtime-active-card"
+          className="bg-slate-900 border border-emerald-500/50 rounded-2xl p-4 space-y-3 shadow-sm"
+        >
+          <div className="flex items-start gap-3">
+            <div className="w-10 h-10 rounded-xl bg-emerald-500/20 border border-emerald-500/40 flex items-center justify-center shrink-0">
+              <CheckCircle2 className="w-5 h-5 text-emerald-400" />
+            </div>
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-2 flex-wrap">
+                <h3 className="text-sm font-bold text-white">
+                  Google Drive &amp; Sheet Aktif via Apps Script
+                </h3>
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
+                  <Radio className="w-3 h-3 animate-pulse" />
+                  Otomatis Realtime
+                </span>
+              </div>
+              <p className="text-xs text-slate-200 mt-1.5 leading-relaxed">
+                Video bukti packing otomatis tersimpan ke Google Drive dan data
+                scan/packing/pickup langsung masuk ke Google Spreadsheet melalui
+                Google Apps Script. Anda <strong>tidak perlu</strong> klik Sign
+                in with Google di bawah ini.
+              </p>
+              {gasConnectionState?.message && (
+                <p
+                  data-testid="gas-panel-test-message"
+                  className={`text-xs font-semibold mt-2 ${
+                    gasConnectionState.connected
+                      ? 'text-emerald-300'
+                      : 'text-amber-300'
+                  }`}
+                >
+                  {gasConnectionState.message}
+                </p>
+              )}
+            </div>
+          </div>
+
+          {onTestGasConnection && (
+            <div className="flex flex-wrap items-center gap-2 pt-0.5">
+              <button
+                type="button"
+                data-testid="gas-panel-test-btn"
+                onClick={() => void onTestGasConnection()}
+                disabled={gasConnectionState?.loading}
+                className="inline-flex items-center gap-1.5 min-h-[40px] px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white text-xs font-bold transition-colors cursor-pointer"
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 ${
+                    gasConnectionState?.loading ? 'animate-spin' : ''
+                  }`}
+                />
+                <span>
+                  {gasConnectionState?.loading
+                    ? 'Menguji Koneksi...'
+                    : 'Tes Koneksi Drive & Sheet'}
+                </span>
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* 1. Status Koneksi Aktif (jika sudah terhubung via OAuth) */}
       {isConnected && sheetInfo && (
         <div
           data-testid="google-sheet-connected-card"
@@ -524,178 +600,229 @@ export const GoogleSheetSyncPanel: React.FC<GoogleSheetSyncPanelProps> = ({
         </div>
       )}
 
-      {/* 2. Akun Google (Official Sign in with Google) */}
-      <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 space-y-3">
-        <div className="flex items-center justify-between gap-2">
-          <div>
-            <h3 className="text-sm font-bold text-white">
-              1. Akun Google Sheets
-            </h3>
-            <p className="text-xs text-slate-400 mt-0.5">
-              {hasGoogleToken
-                ? 'Akun Google siap membuat atau menyinkronkan Google Sheet Anda.'
-                : needsReauth
-                  ? 'Sesi izin Google telah habis. Masuk kembali agar sinkronisasi realtime lanjut berjalan.'
-                  : 'Masuk dengan akun Google pemilik spreadsheet untuk mengaktifkan sinkronisasi langsung.'}
-            </p>
-          </div>
-        </div>
-
-        {hasGoogleToken && googleUser ? (
-          <div className="flex items-center justify-between gap-3 p-3 rounded-xl bg-slate-950 border border-slate-800">
-            <div className="min-w-0">
-              <div className="text-xs font-bold text-white truncate">
-                {googleUser.displayName}
+      {/* 2 & 3. Opsi Login Google OAuth Langsung (disembunyikan dalam lipatan jika Apps Script sudah aktif) */}
+      {hasExternalGas ? (
+        <details className="bg-slate-900 border border-slate-800 rounded-2xl p-4">
+          <summary className="text-xs font-bold text-slate-400 cursor-pointer select-none">
+            Opsi Lanjutan: Hubungkan Google Sheet via Login Google OAuth (opsional)
+          </summary>
+          <p className="text-xs text-slate-400 mt-2 leading-relaxed">
+            Tidak diperlukan jika Anda sudah menggunakan Google Apps Script di
+            atas. Login Google OAuth hanya dapat digunakan pada domain yang
+            terdaftar di Firebase Auth.
+          </p>
+          <div className="mt-3 space-y-3">
+            {hasGoogleToken && googleUser ? (
+              <div className="flex items-center justify-between gap-3 p-3 rounded-xl bg-slate-950 border border-slate-800">
+                <div className="min-w-0">
+                  <div className="text-xs font-bold text-white truncate">
+                    {googleUser.displayName}
+                  </div>
+                  <div className="text-[11px] text-emerald-400 truncate">
+                    {googleUser.email} • Izin Google Sheets aktif
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  data-testid="google-signout-btn"
+                  onClick={() => void handleGoogleSignOut()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold shrink-0 cursor-pointer"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  <span>Ganti akun</span>
+                </button>
               </div>
-              <div className="text-[11px] text-emerald-400 truncate">
-                {googleUser.email} • Izin Google Sheets aktif
+            ) : (
+              <button
+                type="button"
+                data-testid="google-signin-btn"
+                onClick={() => void handleGoogleSignIn()}
+                disabled={signingIn}
+                className="gsi-material-button inline-flex items-center justify-center gap-3 min-h-[44px] px-4 py-2.5 rounded-xl bg-white hover:bg-slate-100 active:bg-slate-200 disabled:opacity-60 text-[#1f1f1f] border border-[#747775] shadow-sm font-medium text-sm transition-colors cursor-pointer"
+              >
+                <span>
+                  {signingIn ? 'Menghubungkan ke Google...' : 'Sign in with Google'}
+                </span>
+              </button>
+            )}
+          </div>
+        </details>
+      ) : (
+        <>
+          {/* 2. Akun Google (Official Sign in with Google) */}
+          <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-bold text-white">
+                  1. Akun Google Sheets
+                </h3>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  {hasGoogleToken
+                    ? 'Akun Google siap membuat atau menyinkronkan Google Sheet Anda.'
+                    : needsReauth
+                      ? 'Sesi izin Google telah habis. Masuk kembali agar sinkronisasi realtime lanjut berjalan.'
+                      : 'Masuk dengan akun Google pemilik spreadsheet untuk mengaktifkan sinkronisasi langsung.'}
+                </p>
               </div>
             </div>
-            <button
-              type="button"
-              data-testid="google-signout-btn"
-              onClick={() => void handleGoogleSignOut()}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold shrink-0 cursor-pointer"
-            >
-              <LogOut className="w-3.5 h-3.5" />
-              <span>Ganti akun</span>
-            </button>
-          </div>
-        ) : (
-          <div className="pt-1">
-            <button
-              type="button"
-              data-testid="google-signin-btn"
-              onClick={() => void handleGoogleSignIn()}
-              disabled={signingIn}
-              className="gsi-material-button inline-flex items-center justify-center gap-3 min-h-[44px] px-4 py-2.5 rounded-xl bg-white hover:bg-slate-100 active:bg-slate-200 disabled:opacity-60 text-[#1f1f1f] border border-[#747775] shadow-sm font-medium text-sm transition-colors cursor-pointer"
-            >
-              <span className="w-5 h-5 shrink-0" aria-hidden="true">
-                <svg
-                  version="1.1"
-                  xmlns="http://www.w3.org/2000/svg"
-                  viewBox="0 0 48 48"
-                  className="w-5 h-5 block"
+
+            {hasGoogleToken && googleUser ? (
+              <div className="flex items-center justify-between gap-3 p-3 rounded-xl bg-slate-950 border border-slate-800">
+                <div className="min-w-0">
+                  <div className="text-xs font-bold text-white truncate">
+                    {googleUser.displayName}
+                  </div>
+                  <div className="text-[11px] text-emerald-400 truncate">
+                    {googleUser.email} • Izin Google Sheets aktif
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  data-testid="google-signout-btn"
+                  onClick={() => void handleGoogleSignOut()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold shrink-0 cursor-pointer"
                 >
-                  <path
-                    fill="#EA4335"
-                    d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"
-                  />
-                  <path
-                    fill="#4285F4"
-                    d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"
-                  />
-                  <path
-                    fill="#FBBC05"
-                    d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"
-                  />
-                  <path
-                    fill="#34A853"
-                    d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"
-                  />
-                  <path fill="none" d="M0 0h48v48H0z" />
-                </svg>
-              </span>
-              <span>
-                {signingIn ? 'Menghubungkan ke Google...' : 'Sign in with Google'}
-              </span>
-            </button>
+                  <LogOut className="w-3.5 h-3.5" />
+                  <span>Ganti akun</span>
+                </button>
+              </div>
+            ) : (
+              <div className="pt-1">
+                <button
+                  type="button"
+                  data-testid="google-signin-btn"
+                  onClick={() => void handleGoogleSignIn()}
+                  disabled={signingIn}
+                  className="gsi-material-button inline-flex items-center justify-center gap-3 min-h-[44px] px-4 py-2.5 rounded-xl bg-white hover:bg-slate-100 active:bg-slate-200 disabled:opacity-60 text-[#1f1f1f] border border-[#747775] shadow-sm font-medium text-sm transition-colors cursor-pointer"
+                >
+                  <span className="w-5 h-5 shrink-0" aria-hidden="true">
+                    <svg
+                      version="1.1"
+                      xmlns="http://www.w3.org/2000/svg"
+                      viewBox="0 0 48 48"
+                      className="w-5 h-5 block"
+                    >
+                      <path
+                        fill="#EA4335"
+                        d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"
+                      />
+                      <path
+                        fill="#4285F4"
+                        d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"
+                      />
+                      <path
+                        fill="#FBBC05"
+                        d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"
+                      />
+                      <path
+                        fill="#34A853"
+                        d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"
+                      />
+                      <path fill="none" d="M0 0h48v48H0z" />
+                    </svg>
+                  </span>
+                  <span>
+                    {signingIn ? 'Menghubungkan ke Google...' : 'Sign in with Google'}
+                  </span>
+                </button>
+              </div>
+            )}
           </div>
-        )}
-      </div>
 
-      {/* 3. Pilih atau Buat Google Sheet */}
-      <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 space-y-4">
-        <div className="flex items-start justify-between gap-2 flex-wrap">
-          <div>
-            <h3 className="text-sm font-bold text-white">
-              2. Pilih Google Sheet Tujuan
-            </h3>
-            <p className="text-xs text-slate-400 mt-0.5">
-              Buat Google Sheet baru secara otomatis atau tempel link Google Sheet
-              milik Anda yang sudah ada.
-            </p>
-          </div>
-          {!hasGoogleToken && (
-            <span className="inline-flex items-center px-2.5 py-1 rounded-lg bg-amber-500/15 border border-amber-500/30 text-[11px] font-semibold text-amber-300">
-              Masuk Google di langkah 1 dulu
-            </span>
-          )}
-        </div>
-
-        {/* Opsi A: Buat Baru */}
-        <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 space-y-2.5">
-          <label
-            htmlFor="new-sheet-title-input"
-            className="block text-xs font-semibold text-slate-200"
-          >
-            Opsi A — Buat Google Sheet Baru Otomatis
-          </label>
-          <div className="flex flex-col sm:flex-row gap-2">
-            <input
-              id="new-sheet-title-input"
-              type="text"
-              value={newSheetTitle}
-              onChange={(e) => setNewSheetTitle(e.target.value)}
-              placeholder="PackBukti - Data Gudang"
-              className="flex-1 min-h-[42px] px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-amber-500"
-            />
-            <button
-              type="button"
-              data-testid="create-google-sheet-btn"
-              onClick={requestCreateSheet}
-              disabled={!hasGoogleToken || busyAction !== null}
-              className="inline-flex items-center justify-center gap-1.5 min-h-[42px] px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-40 text-slate-950 text-xs font-bold transition-colors cursor-pointer shrink-0"
-            >
-              {busyAction === 'create' ? (
-                <RefreshCw className="w-4 h-4 animate-spin" />
-              ) : (
-                <Plus className="w-4 h-4" />
+          {/* 3. Pilih atau Buat Google Sheet */}
+          <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 space-y-4">
+            <div className="flex items-start justify-between gap-2 flex-wrap">
+              <div>
+                <h3 className="text-sm font-bold text-white">
+                  2. Pilih Google Sheet Tujuan
+                </h3>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Buat Google Sheet baru secara otomatis atau tempel link Google Sheet
+                  milik Anda yang sudah ada.
+                </p>
+              </div>
+              {!hasGoogleToken && (
+                <span className="inline-flex items-center px-2.5 py-1 rounded-lg bg-amber-500/15 border border-amber-500/30 text-[11px] font-semibold text-amber-300">
+                  Masuk Google di langkah 1 dulu
+                </span>
               )}
-              <span>Buat Sheet Baru</span>
-            </button>
-          </div>
-        </div>
+            </div>
 
-        {/* Opsi B: Hubungkan yang Sudah Ada */}
-        <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 space-y-2.5">
-          <label
-            htmlFor="existing-sheet-url-input"
-            className="block text-xs font-semibold text-slate-200"
-          >
-            Opsi B — Tempel Link atau ID Google Sheet yang Sudah Ada
-          </label>
-          <div className="flex flex-col sm:flex-row gap-2">
-            <input
-              id="existing-sheet-url-input"
-              data-testid="existing-sheet-url-input"
-              type="text"
-              value={sheetUrlInput}
-              onChange={(e) => setSheetUrlInput(e.target.value)}
-              placeholder="https://docs.google.com/spreadsheets/d/..."
-              className="flex-1 min-h-[42px] px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-amber-500"
-            />
-            <button
-              type="button"
-              data-testid="connect-google-sheet-btn"
-              onClick={requestConnectExistingSheet}
-              disabled={
-                !hasGoogleToken ||
-                !sheetUrlInput.trim() ||
-                busyAction !== null
-              }
-              className="inline-flex items-center justify-center gap-1.5 min-h-[42px] px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-white border border-slate-700 text-xs font-bold transition-colors cursor-pointer shrink-0"
-            >
-              {busyAction === 'connect' ? (
-                <RefreshCw className="w-4 h-4 animate-spin" />
-              ) : (
-                <Link2 className="w-4 h-4" />
-              )}
-              <span>Hubungkan Sheet</span>
-            </button>
+            {/* Opsi A: Buat Baru */}
+            <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 space-y-2.5">
+              <label
+                htmlFor="new-sheet-title-input"
+                className="block text-xs font-semibold text-slate-200"
+              >
+                Opsi A — Buat Google Sheet Baru Otomatis
+              </label>
+              <div className="flex flex-col sm:flex-row gap-2">
+                <input
+                  id="new-sheet-title-input"
+                  type="text"
+                  value={newSheetTitle}
+                  onChange={(e) => setNewSheetTitle(e.target.value)}
+                  placeholder="PackBukti - Data Gudang"
+                  className="flex-1 min-h-[42px] px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-amber-500"
+                />
+                <button
+                  type="button"
+                  data-testid="create-google-sheet-btn"
+                  onClick={requestCreateSheet}
+                  disabled={!hasGoogleToken || busyAction !== null}
+                  className="inline-flex items-center justify-center gap-1.5 min-h-[42px] px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-40 text-slate-950 text-xs font-bold transition-colors cursor-pointer shrink-0"
+                >
+                  {busyAction === 'create' ? (
+                    <RefreshCw className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Plus className="w-4 h-4" />
+                  )}
+                  <span>Buat Sheet Baru</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Opsi B: Hubungkan yang Sudah Ada */}
+            <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 space-y-2.5">
+              <label
+                htmlFor="existing-sheet-url-input"
+                className="block text-xs font-semibold text-slate-200"
+              >
+                Opsi B — Tempel Link atau ID Google Sheet yang Sudah Ada
+              </label>
+              <div className="flex flex-col sm:flex-row gap-2">
+                <input
+                  id="existing-sheet-url-input"
+                  data-testid="existing-sheet-url-input"
+                  type="text"
+                  value={sheetUrlInput}
+                  onChange={(e) => setSheetUrlInput(e.target.value)}
+                  placeholder="https://docs.google.com/spreadsheets/d/..."
+                  className="flex-1 min-h-[42px] px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-amber-500"
+                />
+                <button
+                  type="button"
+                  data-testid="connect-google-sheet-btn"
+                  onClick={requestConnectExistingSheet}
+                  disabled={
+                    !hasGoogleToken ||
+                    !sheetUrlInput.trim() ||
+                    busyAction !== null
+                  }
+                  className="inline-flex items-center justify-center gap-1.5 min-h-[42px] px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-white border border-slate-700 text-xs font-bold transition-colors cursor-pointer shrink-0"
+                >
+                  {busyAction === 'connect' ? (
+                    <RefreshCw className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Link2 className="w-4 h-4" />
+                  )}
+                  <span>Hubungkan Sheet</span>
+                </button>
+              </div>
+            </div>
           </div>
-        </div>
-      </div>
+        </>
+      )}
 
       {/* 4. Daftar Tab yang Disinkronkan Realtime */}
       <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 space-y-2.5">
@@ -710,7 +837,7 @@ export const GoogleSheetSyncPanel: React.FC<GoogleSheetSyncPanelProps> = ({
             >
               <span
                 className={`w-2 h-2 rounded-full shrink-0 ${
-                  isConnected && !needsReauth
+                  (isConnected && !needsReauth) || hasExternalGas
                     ? 'bg-emerald-400'
                     : 'bg-slate-600'
                 }`}

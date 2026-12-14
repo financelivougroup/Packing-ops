@@ -40,10 +40,14 @@ import {
   type RecordingRecord,
 } from './src/utils/packingLogic.ts';
 import {
+  buildAlignedByteRanges,
+  DEFAULT_DRIVE_RESUMABLE_CHUNK_BYTES,
   isExternalGasUrl,
   parseGasResponseJson,
   resolveEffectiveGasScriptUrl,
+  sanitizeVideoMimeType,
 } from './src/utils/gasSync.ts';
+import { isTrustedGoogleScriptHost } from './src/utils/registration.ts';
 import {
   SHEET_TABS,
   ALL_SYNCED_SHEET_TABS,
@@ -2308,6 +2312,243 @@ async function startServer() {
     }
   });
 
+  // Rate limiter per-IP untuk pendaftaran mandiri anggota baru (maks 10 percobaan / 15 menit)
+  const REGISTER_RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000;
+  const REGISTER_RATE_LIMIT_MAX_ATTEMPTS = 10;
+  const registerRateLimitByIp = new Map<string, number[]>();
+
+  /**
+   * Pendaftaran mandiri anggota baru (Nama + PIN 6 digit) langsung dari layar awal.
+   * KEAMANAN:
+   * - Peran SELALU ditetapkan "Packer" di sisi server (input peran/role dari klien diabaikan).
+   * - Validasi nama unik (2-30 karakter, tidak membedakan huruf besar/kecil) & PIN 6 digit kuat.
+   * - Rate limit per-IP (maks 10 permintaan / 15 menit).
+   * - Penerusan ke Google Apps Script hanya diizinkan ke URL env server atau host script.google.com sah (anti-SSRF).
+   * - Nilai PIN TIDAK PERNAH ditulis ke Log Kejadian maupun dikembalikan di respons API.
+   */
+  app.post('/api/packer-register', async (req, res) => {
+    const now = Date.now();
+    const clientIp = String(
+      (req.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim() ||
+        req.ip ||
+        req.socket?.remoteAddress ||
+        'unknown'
+    );
+    const recentAttempts = (registerRateLimitByIp.get(clientIp) || []).filter(
+      (ts) => now - ts < REGISTER_RATE_LIMIT_WINDOW_MS
+    );
+    if (recentAttempts.length >= REGISTER_RATE_LIMIT_MAX_ATTEMPTS) {
+      registerRateLimitByIp.set(clientIp, recentAttempts);
+      return res.status(429).json({
+        status: 'error',
+        success: false,
+        message: 'Terlalu banyak percobaan pendaftaran. Coba lagi dalam beberapa menit.',
+      });
+    }
+    recentAttempts.push(now);
+    registerRateLimitByIp.set(clientIp, recentAttempts);
+
+    const { scriptUrl, nama, pin, confirmPin } = req.body || {};
+    const cleanedNama = String(nama ?? '').trim();
+    if (cleanedNama.length < 2 || cleanedNama.length > 30) {
+      return res.status(400).json({
+        status: 'error',
+        success: false,
+        message: 'Nama anggota harus terdiri dari 2 sampai 30 karakter.',
+      });
+    }
+
+    const pinCheck = validateServerPin6Digits(pin);
+    if (!pinCheck.valid) {
+      return res.status(400).json({
+        status: 'error',
+        success: false,
+        message: pinCheck.error || 'Kata sandi (PIN) harus tepat 6 digit angka.',
+      });
+    }
+
+    if (confirmPin !== undefined && String(confirmPin).trim() !== pinCheck.cleanedPin) {
+      return res.status(400).json({
+        status: 'error',
+        success: false,
+        message: 'Konfirmasi PIN tidak sama dengan PIN yang dimasukkan.',
+      });
+    }
+
+    const fixedRole: 'Packer' = 'Packer';
+    const envGasUrl = getServerGasScriptUrl();
+    const trustedClientGasUrl = isTrustedGoogleScriptHost(scriptUrl)
+      ? String(scriptUrl).trim()
+      : '';
+    const effectiveScriptUrl = envGasUrl || trustedClientGasUrl;
+
+    if (effectiveScriptUrl) {
+      try {
+        const response = await fetch(effectiveScriptUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify({
+            action: 'registerPacker',
+            nama: cleanedNama,
+            pin: pinCheck.cleanedPin,
+          }),
+        });
+        const text = await response.text();
+        const parsed = parseGasResponseJson(text, response.ok, response.status);
+        if (!parsed.ok || !parsed.data) {
+          return res.status(502).json({
+            status: 'error',
+            success: false,
+            message:
+              'Gagal menyimpan pendaftaran ke Google Sheet. Pastikan Apps Script sudah diperbarui ke versi terbaru.',
+          });
+        }
+        const data = parsed.data;
+        if (!data.success) {
+          return res.status(400).json({
+            status: 'error',
+            success: false,
+            message: data.message || 'Gagal mendaftar. Nama mungkin sudah terdaftar.',
+          });
+        }
+
+        const canonicalName = String(data.nama || cleanedNama).trim();
+        const token =
+          typeof data.token === 'string' && data.token.trim()
+            ? data.token.trim()
+            : `tok_${crypto.randomBytes(16).toString('hex')}`;
+        const expiresAtMs =
+          typeof data.expiresAt === 'number'
+            ? data.expiresAt
+            : now + SESSION_DURATION_MS;
+
+        serverSessionMap.set(token, {
+          token,
+          nama: canonicalName,
+          peran: fixedRole,
+          expiresAtMs,
+        });
+
+        // Cerminkan ke daftar lokal bila belum ada agar konsisten secara realtime
+        const existsLocally = serverDaftarPacker.some(
+          (p) => p.nama.toLowerCase() === canonicalName.toLowerCase()
+        );
+        if (!existsLocally) {
+          const { waktuLogKejadian } = getWibDateAndTime(new Date(now));
+          serverDaftarPacker.push({
+            nama: canonicalName,
+            pin: pinCheck.cleanedPin,
+            peran: fixedRole,
+            status: 'Aktif',
+            tanggalDitambahkan: waktuLogKejadian,
+            gagalBerturut: 0,
+            terkunciSampai: '',
+            fotoProfilId: '',
+            fotoProfilDataUrl: '',
+            lockedUntilMs: 0,
+          });
+        }
+        delete serverOnboardingCompleted[canonicalName.toLowerCase()];
+        persistDbToDisk();
+        broadcastRealtimeSync('packer_added');
+
+        const activeNames = Array.isArray(data.packers)
+          ? data.packers
+          : serverDaftarPacker
+              .filter((p) => p.status === 'Aktif')
+              .map((p) => p.nama)
+              .sort((a, b) => a.localeCompare(b, 'id'));
+
+        return res.json({
+          status: 'ok',
+          success: true,
+          nama: canonicalName,
+          peran: fixedRole,
+          token,
+          expiresAt: expiresAtMs,
+          fotoProfilId: '',
+          fotoProfilDataUrl: '',
+          onboardingCompleted: false,
+          packers: activeNames,
+          message: data.message || `Pendaftaran berhasil. Selamat datang, ${canonicalName}!`,
+        });
+      } catch {
+        return res.status(502).json({
+          status: 'error',
+          success: false,
+          message: 'Gagal menghubungi Google Apps Script untuk pendaftaran. Periksa koneksi internet.',
+        });
+      }
+    }
+
+    // Mode server lokal / embedded
+    const existingNames = serverDaftarPacker.map((p) => p.nama);
+    const nameCheck = validateServerUniqueName(cleanedNama, existingNames, 'anggota');
+    if (!nameCheck.valid) {
+      return res.status(400).json({
+        status: 'error',
+        success: false,
+        message: nameCheck.error || `Nama anggota "${cleanedNama}" sudah terdaftar.`,
+      });
+    }
+
+    const { waktuLogKejadian } = getWibDateAndTime(new Date(now));
+    const newPacker: ServerPackerEntry = {
+      nama: nameCheck.cleanedName,
+      pin: pinCheck.cleanedPin,
+      peran: fixedRole,
+      status: 'Aktif',
+      tanggalDitambahkan: waktuLogKejadian,
+      gagalBerturut: 0,
+      terkunciSampai: '',
+      fotoProfilId: '',
+      fotoProfilDataUrl: '',
+      lockedUntilMs: 0,
+    };
+    serverDaftarPacker.push(newPacker);
+    delete serverOnboardingCompleted[newPacker.nama.toLowerCase()];
+
+    const token = `tok_${crypto.randomBytes(16).toString('hex')}`;
+    const expiresAtMs = now + SESSION_DURATION_MS;
+    serverSessionMap.set(token, {
+      token,
+      nama: newPacker.nama,
+      peran: fixedRole,
+      expiresAtMs,
+    });
+
+    // Catat di Log Kejadian TANPA menulis nilai PIN
+    appendServerLogKejadian(
+      newPacker.nama,
+      'Tambah anggota',
+      '-',
+      '-',
+      `Pendaftaran mandiri sebagai Packer (Status: Aktif)`
+    );
+    recordLoginLog(newPacker.nama, fixedRole, 'Berhasil');
+    persistDbToDisk();
+    broadcastRealtimeSync('packer_added');
+
+    const activeNames = serverDaftarPacker
+      .filter((p) => p.status === 'Aktif')
+      .map((p) => p.nama)
+      .sort((a, b) => a.localeCompare(b, 'id'));
+
+    return res.json({
+      status: 'ok',
+      success: true,
+      nama: newPacker.nama,
+      peran: fixedRole,
+      token,
+      expiresAt: expiresAtMs,
+      fotoProfilId: '',
+      fotoProfilDataUrl: '',
+      onboardingCompleted: false,
+      packers: activeNames,
+      message: `Pendaftaran berhasil. Selamat datang, ${newPacker.nama}!`,
+    });
+  });
+
   // [AWAL BAGIAN YANG DIGANTI DI server.ts: Endpoint POST /api/packer/profile-photo]
   /**
    * Ganti foto profil pengguna yang sedang login (Packer dan Admin hanya bisa mengubah fotonya sendiri).
@@ -4257,6 +4498,30 @@ async function startServer() {
       const text = await response.text();
       const parsed = parseGasResponseJson(text, response.ok, response.status);
       if (!parsed.ok) {
+        if (parsed.data?.status === 'forbidden') {
+          try {
+            const sep = effectiveTestUrl.includes('?') ? '&' : '?';
+            const statusResp = await fetch(`${effectiveTestUrl}${sep}action=status`, {
+              method: 'GET',
+            });
+            const statusText = await statusResp.text();
+            const statusParsed = parseGasResponseJson(
+              statusText,
+              statusResp.ok,
+              statusResp.status
+            );
+            if (statusParsed.ok) {
+              return res.json({
+                status: 'ok',
+                message:
+                  'Koneksi Google Apps Script aktif & siap digunakan! Video Drive dan data Google Sheet otomatis tersinkron.',
+                data: statusParsed.data,
+              });
+            }
+          } catch {
+            // Lanjutkan mengembalikan pesan error asli di bawah
+          }
+        }
         return res.status(502).json({
           status: 'error',
           message: parsed.errorMessage || 'Gagal menghubungi Google Apps Script.',
@@ -4473,120 +4738,199 @@ async function startServer() {
     };
 
     try {
-      const targetMimeType =
-        typeof mimeType === 'string' && mimeType.trim()
-          ? mimeType.trim()
-          : metadata?.fileName?.endsWith('.mp4')
-            ? 'video/mp4'
-            : 'video/webm';
+      const targetMimeType = sanitizeVideoMimeType(mimeType, metadata?.fileName);
 
       if (hasChunkedUpload) {
-        const initResp = await fetch(effectiveGasUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-          body: JSON.stringify({
-            action: 'initResumableDriveUpload',
-            metadata,
-            mimeType: targetMimeType,
-            totalBytes: totalUploadedBytes,
-          }),
-        });
-        const initText = await initResp.text();
-        const initResult = parseGasResponseJson(initText, initResp.ok, initResp.status);
-        const initParsed = initResult.data || {};
+        const chunkMeta: Array<{ path: string; size: number; start: number; end: number }> = [];
+        let runningOffset = 0;
+        for (const cp of chunkPaths) {
+          const st = fs.statSync(cp);
+          chunkMeta.push({
+            path: cp,
+            size: st.size,
+            start: runningOffset,
+            end: runningOffset + st.size - 1,
+          });
+          runningOffset += st.size;
+        }
 
-        const resumableUploadUrl =
-          initResult.ok && typeof initParsed.uploadUrl === 'string'
-            ? initParsed.uploadUrl
-            : '';
-
-        if (resumableUploadUrl) {
-          let offset = 0;
-          let driveResultData: Record<string, unknown> = {};
-
-          for (let i = 0; i < chunkPaths.length; i++) {
-            const chunkBuf = await fs.promises.readFile(chunkPaths[i]);
-            const start = offset;
-            const end = offset + chunkBuf.length - 1;
-            offset += chunkBuf.length;
-
-            const putResp = await fetch(resumableUploadUrl, {
-              method: 'PUT',
-              headers: {
-                'Content-Type': targetMimeType,
-                'Content-Length': String(chunkBuf.length),
-                'Content-Range': `bytes ${start}-${end}/${totalUploadedBytes}`,
-              },
-              body: chunkBuf,
-            });
-
-            if (putResp.status === 200 || putResp.status === 201) {
-              const doneText = await putResp.text();
-              try {
-                driveResultData = JSON.parse(doneText);
-              } catch {
-                driveResultData = {};
+        const readAlignedSliceFromChunks = async (
+          rangeStart: number,
+          rangeEnd: number
+        ): Promise<Buffer> => {
+          const targetLen = rangeEnd - rangeStart + 1;
+          const out = Buffer.allocUnsafe(targetLen);
+          let outOffset = 0;
+          for (const cm of chunkMeta) {
+            if (cm.end < rangeStart) continue;
+            if (cm.start > rangeEnd) break;
+            const overlapStart = Math.max(rangeStart, cm.start);
+            const overlapEnd = Math.min(rangeEnd, cm.end);
+            const readLen = overlapEnd - overlapStart + 1;
+            const fileOffset = overlapStart - cm.start;
+            const fh = await fs.promises.open(cm.path, 'r');
+            try {
+              let bytesReadTotal = 0;
+              while (bytesReadTotal < readLen) {
+                const { bytesRead } = await fh.read(
+                  out,
+                  outOffset + bytesReadTotal,
+                  readLen - bytesReadTotal,
+                  fileOffset + bytesReadTotal
+                );
+                if (bytesRead <= 0) break;
+                bytesReadTotal += bytesRead;
               }
-            } else if (putResp.status !== 308) {
-              const errTxt = await putResp.text().catch(() => '');
-              throw new Error(
-                `Gagal mengirim bagian video ke Google Drive (HTTP ${putResp.status}): ${errTxt.slice(0, 160)}`
-              );
+            } finally {
+              await fh.close();
             }
+            outOffset += readLen;
           }
+          return out;
+        };
 
-          const uploadedFileId =
-            typeof driveResultData.id === 'string' ? driveResultData.id : '';
-          const uploadedFileUrl = uploadedFileId
-            ? `https://drive.google.com/file/d/${uploadedFileId}/view?usp=drivesdk`
-            : '';
-
-          const finalizeResp = await fetch(effectiveGasUrl, {
+        let resumableErrorMsg = '';
+        try {
+          const initResp = await fetch(effectiveGasUrl, {
             method: 'POST',
             headers: { 'Content-Type': 'text/plain;charset=utf-8' },
             body: JSON.stringify({
-              action: 'finalizeUploadedDriveFile',
+              action: 'initResumableDriveUpload',
               metadata,
-              fileId: uploadedFileId,
-              fileUrl: uploadedFileUrl,
-              folderPath: initParsed.folderPath || metadata?.driveFolderPath,
+              mimeType: targetMimeType,
+              totalBytes: totalUploadedBytes,
             }),
           });
-          const finalizeText = await finalizeResp.text();
-          const finalizeResult = parseGasResponseJson(
-            finalizeText,
-            finalizeResp.ok,
-            finalizeResp.status
-          );
-          if (!finalizeResult.ok) {
-            return res.status(502).json({
-              status: 'error',
-              message:
-                finalizeResult.errorMessage ||
-                'Gagal mencatat hasil upload video ke Google Spreadsheet.',
+          const initText = await initResp.text();
+          const initResult = parseGasResponseJson(initText, initResp.ok, initResp.status);
+          const initParsed = initResult.data || {};
+
+          const resumableUploadUrl =
+            initResult.ok && typeof initParsed.uploadUrl === 'string'
+              ? initParsed.uploadUrl
+              : '';
+
+          if (resumableUploadUrl) {
+            const alignedRanges = buildAlignedByteRanges(
+              totalUploadedBytes,
+              DEFAULT_DRIVE_RESUMABLE_CHUNK_BYTES
+            );
+            let driveResultData: Record<string, unknown> = {};
+
+            for (const range of alignedRanges) {
+              const sliceBuf = await readAlignedSliceFromChunks(range.start, range.end);
+              const putResp = await fetch(resumableUploadUrl, {
+                method: 'PUT',
+                headers: {
+                  'Content-Type': targetMimeType,
+                  'Content-Length': String(sliceBuf.length),
+                  'Content-Range': `bytes ${range.start}-${range.end}/${totalUploadedBytes}`,
+                },
+                body: new Uint8Array(sliceBuf),
+              });
+
+              if (putResp.status === 200 || putResp.status === 201) {
+                const doneText = await putResp.text();
+                try {
+                  driveResultData = JSON.parse(doneText);
+                } catch {
+                  driveResultData = {};
+                }
+                break;
+              } else if (putResp.status !== 308) {
+                const errTxt = await putResp.text().catch(() => '');
+                throw new Error(
+                  `Gagal mengirim bagian video ke Google Drive (HTTP ${putResp.status}): ${errTxt.slice(0, 160)}`
+                );
+              }
+            }
+
+            const uploadedFileId =
+              typeof driveResultData.id === 'string' ? driveResultData.id : '';
+            const uploadedFileUrl = uploadedFileId
+              ? `https://drive.google.com/file/d/${uploadedFileId}/view?usp=drivesdk`
+              : '';
+
+            if (!uploadedFileUrl) {
+              throw new Error('Google Drive tidak mengembalikan ID file setelah upload selesai.');
+            }
+
+            const finalizeResp = await fetch(effectiveGasUrl, {
+              method: 'POST',
+              headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+              body: JSON.stringify({
+                action: 'finalizeUploadedDriveFile',
+                metadata,
+                fileId: uploadedFileId,
+                fileUrl: uploadedFileUrl,
+                folderPath: initParsed.folderPath || metadata?.driveFolderPath,
+              }),
             });
+            const finalizeText = await finalizeResp.text();
+            let finalizeResult = parseGasResponseJson(
+              finalizeText,
+              finalizeResp.ok,
+              finalizeResp.status
+            );
+
+            // Jika finalize gagal (misalnya skrip lama), tetap catat baris ke Spreadsheet menggunakan link Drive yang sudah terunggah
+            if (!finalizeResult.ok) {
+              const sheetOnlyResp = await fetch(effectiveGasUrl, {
+                method: 'POST',
+                headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+                body: JSON.stringify({
+                  action: 'uploadRecording',
+                  metadata: { ...metadata, driveFileUrl: uploadedFileUrl },
+                  videoBase64: '',
+                  mimeType: targetMimeType,
+                }),
+              });
+              const sheetOnlyText = await sheetOnlyResp.text();
+              finalizeResult = parseGasResponseJson(
+                sheetOnlyText,
+                sheetOnlyResp.ok,
+                sheetOnlyResp.status
+              );
+            }
+
+            if (!finalizeResult.ok) {
+              return res.status(502).json({
+                status: 'error',
+                message:
+                  finalizeResult.errorMessage ||
+                  'Video berhasil masuk ke Drive, tetapi gagal mencatat baris ke Google Spreadsheet.',
+              });
+            }
+
+            const finalizeParsed = finalizeResult.data || {};
+            const resolvedFileUrl =
+              String(finalizeParsed.fileUrl || uploadedFileUrl || '').trim();
+            await syncUploadedRowToServerCache(resolvedFileUrl);
+
+            return res.json({
+              status: 'ok',
+              chunked: true,
+              uploadedBytes: totalUploadedBytes,
+              fileId: finalizeParsed.fileId || uploadedFileId,
+              fileUrl: resolvedFileUrl,
+              folderPath:
+                finalizeParsed.folderPath ||
+                initParsed.folderPath ||
+                metadata?.driveFolderPath,
+              previousVideoUrl: finalizeParsed.previousVideoUrl || '',
+            });
+          } else {
+            resumableErrorMsg = initResult.errorMessage || '';
           }
-
-          const finalizeParsed = finalizeResult.data || {};
-          const resolvedFileUrl =
-            String(finalizeParsed.fileUrl || uploadedFileUrl || '').trim();
-          await syncUploadedRowToServerCache(resolvedFileUrl);
-
-          return res.json({
-            status: 'ok',
-            chunked: true,
-            uploadedBytes: totalUploadedBytes,
-            fileId: finalizeParsed.fileId || uploadedFileId,
-            fileUrl: resolvedFileUrl,
-            folderPath:
-              finalizeParsed.folderPath ||
-              initParsed.folderPath ||
-              metadata?.driveFolderPath,
-            previousVideoUrl: finalizeParsed.previousVideoUrl || '',
-          });
+        } catch (resumableErr) {
+          resumableErrorMsg =
+            resumableErr instanceof Error
+              ? resumableErr.message
+              : 'Upload bertahap Google Drive gagal.';
         }
 
-        if (totalUploadedBytes <= 35 * 1024 * 1024) {
+        // Fallback otomatis ke uploadRecording langsung via Apps Script untuk video <= 30 MB
+        if (totalUploadedBytes <= 30 * 1024 * 1024) {
           const buffers = await Promise.all(
             chunkPaths.map((p) => fs.promises.readFile(p))
           );
@@ -4612,6 +4956,7 @@ async function startServer() {
               status: 'error',
               message:
                 fallbackResult.errorMessage ||
+                resumableErrorMsg ||
                 'Gagal mengunggah video ke Google Drive melalui Apps Script.',
             });
           }
@@ -4633,8 +4978,8 @@ async function startServer() {
         return res.status(502).json({
           status: 'error',
           message:
-            initResult.errorMessage ||
-            'Skrip Google Apps Script perlu diperbarui ke template terbaru agar mendukung upload video besar (>35 MB) secara bertahap.',
+            resumableErrorMsg ||
+            'Skrip Google Apps Script perlu diperbarui ke template terbaru agar mendukung upload video besar (>30 MB) secara bertahap.',
         });
       }
 

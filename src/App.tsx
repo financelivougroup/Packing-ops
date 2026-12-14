@@ -921,6 +921,91 @@ export function App() {
   );
 
   /**
+   * Pendaftaran mandiri anggota baru (Nama + PIN 6 digit) dari layar awal.
+   * Peran selalu ditetapkan "Packer" oleh server dan pengguna langsung masuk setelah berhasil.
+   */
+  const handleRegisterPacker = useCallback(
+    async (nama: string, pin: string, confirmPin: string) => {
+      const targetUrl = getConfiguredScriptUrl();
+      if (!targetUrl) {
+        return {
+          success: false,
+          status: 'error' as const,
+          message: 'Aplikasi belum dikonfigurasi, hubungi admin',
+        };
+      }
+      try {
+        const res = await fetch('/api/packer-register', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            scriptUrl: targetUrl,
+            nama,
+            pin,
+            confirmPin,
+          }),
+        });
+        const data = await res.json();
+        if (data && data.success) {
+          const cleanName = (data.nama || nama).trim();
+          const role = normalizePackerRole(data.peran || 'Packer');
+          const token =
+            data.token ||
+            `tok_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+          const expiresAtMs =
+            typeof data.expiresAt === 'number'
+              ? data.expiresAt
+              : Date.now() + 12 * 60 * 60 * 1000;
+
+          if (Array.isArray(data.packers) && data.packers.length > 0) {
+            const saved = savePackerNamesList(data.packers);
+            setPackerNamesList(saved);
+          } else {
+            setPackerNamesList((prev) => {
+              const exists = prev.some(
+                (n) => n.toLowerCase() === cleanName.toLowerCase()
+              );
+              const next = exists ? prev : [...prev, cleanName];
+              return savePackerNamesList(next);
+            });
+          }
+
+          const newSession = saveActivePackerSession(
+            cleanName,
+            role,
+            token,
+            expiresAtMs,
+            '',
+            '',
+            false
+          );
+          setActiveSession(newSession);
+          handleUpdateSettings({ packerName: cleanName });
+          setActiveTab('scanner');
+          setPreviousMainTab('scanner');
+          return {
+            success: true,
+            status: 'ok' as const,
+            message: data.message || 'Pendaftaran berhasil',
+          };
+        }
+        return {
+          success: false,
+          status: 'error' as const,
+          message: data?.message || 'Gagal mendaftar. Coba lagi.',
+        };
+      } catch {
+        return {
+          success: false,
+          status: 'error' as const,
+          message: 'Gagal menghubungi server pendaftaran. Periksa koneksi internet.',
+        };
+      }
+    },
+    [handleUpdateSettings]
+  );
+
+  /**
    * Mengunggah foto profil 256x256 JPEG pengguna yang sedang login
    */
   const handleUpdateProfilePhoto = useCallback(
@@ -1273,6 +1358,10 @@ export function App() {
   );
 
   useEffect(() => {
+    if (activePackerName && (typeof navigator === 'undefined' || navigator.onLine)) {
+      void runUploadQueueWorker(true);
+      void flushOfflinePickupQueue();
+    }
     const timer = window.setInterval(() => {
       void runUploadQueueWorker(false);
       void flushOfflinePickupQueue();
@@ -1287,7 +1376,7 @@ export function App() {
       window.clearInterval(timer);
       window.removeEventListener('online', handleOnline);
     };
-  }, [runUploadQueueWorker, flushOfflinePickupQueue]);
+  }, [activePackerName, runUploadQueueWorker, flushOfflinePickupQueue]);
 
   /**
    * Aksi tombol Segarkan di halaman Data:
@@ -2054,7 +2143,7 @@ export function App() {
     ]
   );
 
-  // JIKA BELUM LOGIN PACKER (Nama + PIN 6 Digit): Tampilkan Layar Login
+  // JIKA BELUM LOGIN PACKER (Nama + PIN 6 Digit): Tampilkan Layar Login / Daftar Baru
   if (!activeSession || !activePackerName) {
     return (
       <PackerSelectScreen
@@ -2062,6 +2151,7 @@ export function App() {
         isLoadingPackers={isLoadingPackers}
         onRefreshPackers={fetchPackerListFromServer}
         onVerifyPinLogin={handleVerifyPinLogin}
+        onRegisterPacker={handleRegisterPacker}
         configuredScriptUrl={configuredScriptUrl}
         theme={theme}
         onToggleTheme={handleToggleTheme}
