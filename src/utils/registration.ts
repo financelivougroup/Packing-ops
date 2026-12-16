@@ -1,4 +1,4 @@
-import { validatePackerPin6Digits, validateUniqueName } from './packingLogic';
+import { validatePackerPin6Digits, validateUniqueName } from './packingLogic.ts';
 
 export interface SelfRegistrationValidationResult {
   valid: boolean;

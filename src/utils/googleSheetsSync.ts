@@ -1,8 +1,9 @@
-import { detectOrderSource, type OrderSource } from './packingLogic';
+import { detectOrderSource, type OrderSource } from './packingLogic.ts';
 
 export const SHEET_TABS = {
   DATA_PACKING: 'Data Packing',
   DATA_PICKUP: 'Data Pickup',
+  DATA_RETUR: 'Data Retur',
   DAFTAR_PACKER: 'Daftar Packer',
   DAFTAR_PERANGKAT: 'Daftar Perangkat',
   POLA_NOMOR: 'Pola Nomor',
@@ -12,6 +13,7 @@ export const SHEET_TABS = {
 export const ALL_SYNCED_SHEET_TABS = [
   SHEET_TABS.DATA_PACKING,
   SHEET_TABS.DATA_PICKUP,
+  SHEET_TABS.DATA_RETUR,
   SHEET_TABS.DAFTAR_PACKER,
   SHEET_TABS.DAFTAR_PERANGKAT,
   SHEET_TABS.POLA_NOMOR,
@@ -38,6 +40,19 @@ export const SHEET_HEADERS: Record<string, string[]> = {
     'Nama Petugas',
     'Perangkat',
     'Link Bukti Pickup',
+  ],
+  [SHEET_TABS.DATA_RETUR]: [
+    'Nomor Order',
+    'Nomor Resi',
+    'Kondisi',
+    'Catatan',
+    'Jumlah Foto',
+    'Link Foto',
+    'Link Video',
+    'Nama Petugas',
+    'Tanggal Retur',
+    'Jam Retur',
+    'Perangkat',
   ],
   [SHEET_TABS.DAFTAR_PACKER]: [
     'Nama Packer',
@@ -92,6 +107,31 @@ export interface SheetPickupRow {
   videoUrl?: string;
   durasiDetik?: number;
   durasiFormatted?: string;
+}
+
+export interface SheetReturRow {
+  id: string;
+  nomorOrder: string;
+  nomorResi: string;
+  scannedCode: string;
+  sumber: OrderSource;
+  kondisi: string;
+  catatan: string;
+  photos: Array<{
+    id: string;
+    fileName: string;
+    url: string;
+    capturedAt: string;
+  }>;
+  videoUrl: string;
+  videoFileName: string;
+  videoDurationSeconds: number;
+  namaPetugas: string;
+  perangkat: string;
+  tanggalRetur: string;
+  jamRetur: string;
+  timestampMs: number;
+  uploadStatus: 'synced' | 'pending' | 'failed';
 }
 
 export interface SheetPackerRow {
@@ -517,9 +557,104 @@ export function mergePickupRowsInitial(
   return merged;
 }
 
+export function serializeReturRowsToSheetValues(
+  rows: SheetReturRow[]
+): string[][] {
+  return [
+    SHEET_HEADERS[SHEET_TABS.DATA_RETUR],
+    ...rows.map((r) => [
+      normalizeCell(r.nomorOrder),
+      normalizeCell(r.nomorResi),
+      normalizeCell(r.kondisi),
+      normalizeCell(r.catatan),
+      String((r.photos || []).length),
+      (r.photos || [])
+        .map((p) => normalizeCell(p.url))
+        .filter(Boolean)
+        .join('\n'),
+      normalizeCell(r.videoUrl),
+      normalizeCell(r.namaPetugas),
+      normalizeCell(r.tanggalRetur),
+      normalizeCell(r.jamRetur),
+      normalizeCell(r.perangkat),
+    ]),
+  ];
+}
+
+export function parseReturRowsFromSheetValues(
+  values: unknown[][] | undefined
+): SheetReturRow[] {
+  if (!Array.isArray(values) || values.length <= 1) return [];
+  const out: SheetReturRow[] = [];
+  for (let i = 1; i < values.length; i++) {
+    const row = Array.isArray(values[i]) ? values[i] : [];
+    const nomorOrder = normalizeCell(row[0]);
+    const nomorResi = normalizeCell(row[1]);
+    if (!nomorOrder && !nomorResi) continue;
+    const kondisi = normalizeCell(row[2]);
+    const catatan = normalizeCell(row[3]);
+    const rawLinks = normalizeCell(row[5]);
+    const photoUrls = rawLinks
+      ? rawLinks
+          .split(/[\n,]+/)
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : [];
+    const videoUrl = normalizeCell(row[6]);
+    const namaPetugas = normalizeCell(row[7]);
+    const tanggalRetur = normalizeCell(row[8]);
+    const jamRetur = normalizeCell(row[9]);
+    const perangkat = normalizeCell(row[10]);
+
+    out.push({
+      id: `ret_sheet_${i}_${(nomorOrder || nomorResi).replace(/[^a-zA-Z0-9]/g, '').slice(0, 16)}`,
+      nomorOrder,
+      nomorResi,
+      scannedCode: nomorOrder || nomorResi,
+      sumber: detectOrderSource(nomorOrder, nomorResi),
+      kondisi,
+      catatan,
+      photos: photoUrls.map((url, idx) => ({
+        id: `ret_sh_ph_${i}_${idx + 1}`,
+        fileName: `Retur_Foto_${idx + 1}.jpg`,
+        url,
+        capturedAt: `${tanggalRetur} ${jamRetur}`.trim(),
+      })),
+      videoUrl,
+      videoFileName: videoUrl ? `Retur_Video_${nomorOrder || nomorResi}.mp4` : '',
+      videoDurationSeconds: 0,
+      namaPetugas,
+      perangkat,
+      tanggalRetur,
+      jamRetur,
+      timestampMs: Date.now() - i * 1000,
+      uploadStatus: 'synced',
+    });
+  }
+  return out;
+}
+
+export function mergeReturRowsInitial(
+  sheetRows: SheetReturRow[],
+  appRows: SheetReturRow[]
+): SheetReturRow[] {
+  if (sheetRows.length === 0) return [...appRows];
+  const merged = [...sheetRows];
+  const seen = new Set(merged.map((r) => packingRowKey(r)));
+  for (const r of appRows) {
+    const k = packingRowKey(r);
+    if (!seen.has(k)) {
+      merged.push(r);
+      seen.add(k);
+    }
+  }
+  return merged;
+}
+
 export function computeSyncFingerprint(data: {
   orders: SheetPackingRow[];
   pickups: SheetPickupRow[];
+  returs?: SheetReturRow[];
   packers: SheetPackerRow[];
   devices: SheetDeviceRow[];
   patterns: SheetPolaRow[];
@@ -528,6 +663,7 @@ export function computeSyncFingerprint(data: {
   return JSON.stringify({
     o: serializePackingRowsToSheetValues(data.orders),
     p: serializePickupRowsToSheetValues(data.pickups),
+    rt: serializeReturRowsToSheetValues(data.returs || []),
     u: serializePackersToSheetValues(data.packers),
     d: serializeDevicesToSheetValues(data.devices),
     r: serializePolaToSheetValues(data.patterns),

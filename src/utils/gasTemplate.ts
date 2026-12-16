@@ -48,6 +48,7 @@ const TAB_LOG_KEJADIAN = "Log Kejadian";
 const TAB_POLA_NOMOR = "Pola Nomor";
 const TAB_DAFTAR_PERANGKAT = "Daftar Perangkat";
 const TAB_DATA_PICKUP = "Data Pickup";
+const TAB_DATA_RETUR = "Data Retur";
 
 const MAX_PIN_ATTEMPTS = 5;
 const LOCK_DURATION_MS = 15 * 60 * 1000; // 15 menit (sesuai aturan A3)
@@ -433,6 +434,11 @@ function doPost(e) {
       return recordPickupToSheetAndDrive(ss, pData);
     }
 
+    if (action === "recordRetur") {
+      const rData = payload.returData || {};
+      return recordReturToSheetAndDrive(ss, rData);
+    }
+
     // Upload dari antrean tertunda tetap berjalan dan TIDAK bergantung pada masa berlaku token
     const meta = payload.metadata || {};
     const base64Video = payload.videoBase64 || "";
@@ -763,6 +769,31 @@ function ensureSheetsExist(ss) {
     sheetPickup.setFrozenRows(1);
     sheetPickup.getRange("A:B").setNumberFormat("@");
   }
+
+  // 8. Tab "Data Retur" (11 Kolom: Nomor Order, Nomor Resi, Kondisi, Catatan, Jumlah Foto, Link Foto, Link Video, Nama Petugas, Tanggal Retur, Jam Retur, Perangkat)
+  let sheetRetur = ss.getSheetByName(TAB_DATA_RETUR);
+  if (!sheetRetur) {
+    sheetRetur = ss.insertSheet(TAB_DATA_RETUR);
+    const headersRetur = [
+      "Nomor Order",
+      "Nomor Resi",
+      "Kondisi",
+      "Catatan",
+      "Jumlah Foto",
+      "Link Foto",
+      "Link Video",
+      "Nama Petugas",
+      "Tanggal Retur",
+      "Jam Retur",
+      "Perangkat"
+    ];
+    sheetRetur.getRange(1, 1, 1, headersRetur.length).setValues([headersRetur])
+      .setFontWeight("bold")
+      .setBackground("#0f172a")
+      .setFontColor("#ffffff");
+    sheetRetur.setFrozenRows(1);
+    sheetRetur.getRange("A:B").setNumberFormat("@");
+  }
 }
 
 function readDataPickupRows(ss) {
@@ -857,6 +888,127 @@ function recordPickupToSheetAndDrive(ss, pData) {
       fileId: fileId,
       fileUrl: fileUrl,
       message: "Data pickup tersimpan di Spreadsheet & Drive."
+    });
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function recordReturToSheetAndDrive(ss, rData) {
+  var lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    var sheetRetur = ss.getSheetByName(TAB_DATA_RETUR);
+    if (!sheetRetur) {
+      ensureSheetsExist(ss);
+      sheetRetur = ss.getSheetByName(TAB_DATA_RETUR);
+    }
+    var nomorOrder = String(rData.nomorOrder || "").trim();
+    var nomorResi = String(rData.nomorResi || "").trim();
+    if (nomorOrder === "-") nomorOrder = "";
+    if (nomorResi === "-") nomorResi = "";
+    if (!nomorOrder && !nomorResi) {
+      return jsonResponse({ status: "error", message: "Nomor Order atau Resi retur kosong." });
+    }
+
+    var kondisi = String(rData.kondisi || "").trim();
+    var catatan = String(rData.catatan || "").trim();
+    var namaPetugas = String(rData.namaPetugas || "Petugas").trim();
+    var now = new Date();
+    var tanggalRetur = String(rData.tanggalRetur || Utilities.formatDate(now, "Asia/Jakarta", "dd/MM/yyyy")).trim();
+    var jamRetur = String(rData.jamRetur || Utilities.formatDate(now, "Asia/Jakarta", "HH:mm")).trim();
+    var perangkat = String(rData.perangkat || "").trim();
+
+    var rootFolder = getOrCreateRootFolder();
+    var dateFolderName = Utilities.formatDate(now, "Asia/Jakarta", "yyyy-MM-dd");
+    var dateFolder = getOrCreateSubFolder(rootFolder, dateFolderName);
+    var returRoot = getOrCreateSubFolder(dateFolder, "Retur");
+    var itemFolderName = sanitizeFolderName(nomorOrder || nomorResi);
+    var itemFolder = getOrCreateSubFolder(returRoot, itemFolderName);
+
+    var uploadedPhotoUrls = [];
+    var incomingPhotos = Array.isArray(rData.photos) ? rData.photos : [];
+    for (var pi = 0; pi < incomingPhotos.length; pi++) {
+      var ph = incomingPhotos[pi] || {};
+      if (ph.base64 && String(ph.base64).length > 0) {
+        var phBytes = Utilities.base64Decode(String(ph.base64));
+        var phMime = String(ph.mimeType || "image/jpeg");
+        var phName = String(ph.fileName || ("Retur_Foto_" + (pi + 1) + ".jpg"));
+        var phBlob = Utilities.newBlob(phBytes, phMime, phName);
+        var phFile = itemFolder.createFile(phBlob);
+        uploadedPhotoUrls.push(phFile.getUrl());
+      } else if (ph.url && String(ph.url).indexOf("http") === 0) {
+        uploadedPhotoUrls.push(String(ph.url));
+      }
+    }
+
+    var videoUrl = String(rData.videoUrl || "").trim();
+    if (rData.videoBase64 && String(rData.videoBase64).length > 0) {
+      var vidBytes = Utilities.base64Decode(String(rData.videoBase64));
+      var vidMime = String(rData.mimeType || "video/mp4").split(";")[0].trim() || "video/mp4";
+      var vidName = String(rData.videoFileName || ("Retur_Video_" + itemFolderName + ".mp4"));
+      var vidBlob = Utilities.newBlob(vidBytes, vidMime, vidName);
+      var vidFile = itemFolder.createFile(vidBlob);
+      videoUrl = vidFile.getUrl();
+    }
+
+    // Cari apakah Nomor Order / Resi sudah ada di tab Data Retur agar 1 order/resi = 1 baris gabungan
+    var existingData = sheetRetur.getDataRange().getDisplayValues();
+    var targetRow = -1;
+    var orderLower = nomorOrder.toLowerCase();
+    var resiLower = nomorResi.toLowerCase();
+    for (var i = 1; i < existingData.length; i++) {
+      var rowO = String(existingData[i][0] || "").trim().toLowerCase();
+      var rowR = String(existingData[i][1] || "").trim().toLowerCase();
+      if ((orderLower && rowO === orderLower) || (resiLower && rowR === resiLower)) {
+        targetRow = i + 1;
+        break;
+      }
+    }
+
+    if (targetRow === -1) {
+      targetRow = sheetRetur.getLastRow() + 1;
+    } else {
+      var prevLinksRaw = String(sheetRetur.getRange(targetRow, 6).getDisplayValue() || "").trim();
+      if (prevLinksRaw) {
+        var prevParts = prevLinksRaw.split(/\\n/);
+        for (var k = 0; k < prevParts.length; k++) {
+          var prevU = String(prevParts[k] || "").trim();
+          if (prevU && uploadedPhotoUrls.indexOf(prevU) === -1) {
+            uploadedPhotoUrls.unshift(prevU);
+          }
+        }
+      }
+      if (!videoUrl) {
+        var prevVidVal = sheetRetur.getRange(targetRow, 7).getRichTextValue();
+        videoUrl = (prevVidVal && prevVidVal.getLinkUrl()) ? prevVidVal.getLinkUrl() : String(sheetRetur.getRange(targetRow, 7).getDisplayValue() || "").trim();
+      }
+    }
+
+    sheetRetur.getRange(targetRow, 1).setNumberFormat("@").setValue(nomorOrder);
+    sheetRetur.getRange(targetRow, 2).setNumberFormat("@").setValue(nomorResi);
+    sheetRetur.getRange(targetRow, 3).setValue(kondisi);
+    sheetRetur.getRange(targetRow, 4).setValue(catatan);
+    sheetRetur.getRange(targetRow, 5).setValue(uploadedPhotoUrls.length);
+    sheetRetur.getRange(targetRow, 6).setNumberFormat("@").setValue(uploadedPhotoUrls.join("\\n"));
+    if (videoUrl && videoUrl.indexOf("http") === 0) {
+      var vidRich = SpreadsheetApp.newRichTextValue().setText("Lihat video retur").setLinkUrl(videoUrl).build();
+      sheetRetur.getRange(targetRow, 7).setRichTextValue(vidRich);
+    } else {
+      sheetRetur.getRange(targetRow, 7).setValue(videoUrl);
+    }
+    sheetRetur.getRange(targetRow, 8).setValue(namaPetugas);
+    sheetRetur.getRange(targetRow, 9).setValue(parseToSheetDateObject(tanggalRetur)).setNumberFormat("dd/mm/yyyy");
+    sheetRetur.getRange(targetRow, 10).setValue(jamRetur).setNumberFormat("HH:mm");
+    sheetRetur.getRange(targetRow, 11).setNumberFormat("@").setValue(perangkat);
+    SpreadsheetApp.flush();
+
+    return jsonResponse({
+      status: "ok",
+      photoUrls: uploadedPhotoUrls,
+      videoUrl: videoUrl,
+      folderUrl: itemFolder.getUrl(),
+      message: "Bukti foto & video retur tersimpan di Spreadsheet & Drive."
     });
   } finally {
     lock.releaseLock();
@@ -1006,7 +1158,7 @@ function readPolaNomorRows(ss) {
   var colNama = findColumnIndexByHeader(headers, ["nama pola", "nama"]);
   var colAwalan = findColumnIndexByHeader(headers, ["awalan", "prefix"]);
   var colPanjang = findColumnIndexByHeader(headers, ["panjang", "length"]);
-  var colFormat = findColumnIndexByHeader(headers, ["format", "regex", "pola"]);
+  var colFormat = findColumnIndexByHeader(headers, ["format", "regex"]);
   var colAktif = findColumnIndexByHeader(headers, ["aktif", "status"]);
 
   var rows = [];
@@ -1087,11 +1239,19 @@ function setupDataPackingFormatting(optSheet) {
  * Cari nomor kolom (1-indexed) berdasarkan NAMA HEADER (bukan posisi kolom tetap)
  */
 function findColumnIndexByHeader(headers, keywords) {
-  for (var i = 0; i < headers.length; i++) {
-    var h = String(headers[i] || "").toLowerCase().trim();
-    for (var j = 0; j < keywords.length; j++) {
-      if (h === keywords[j] || h.indexOf(keywords[j]) !== -1) {
+  for (var j = 0; j < keywords.length; j++) {
+    for (var i = 0; i < headers.length; i++) {
+      var hExact = String(headers[i] || "").toLowerCase().trim();
+      if (hExact === keywords[j]) {
         return i + 1;
+      }
+    }
+  }
+  for (var j2 = 0; j2 < keywords.length; j2++) {
+    for (var i2 = 0; i2 < headers.length; i2++) {
+      var hSub = String(headers[i2] || "").toLowerCase().trim();
+      if (hSub.indexOf(keywords[j2]) !== -1) {
+        return i2 + 1;
       }
     }
   }

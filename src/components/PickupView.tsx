@@ -1666,18 +1666,14 @@ export const PickupView: React.FC<PickupViewProps> = ({
                           </span>
                           <span
                             data-testid={
-                              primaryId.label === 'Order'
+                              primaryId.label === 'Nomor Order'
                                 ? 'pickup-active-nomor-order'
-                                : primaryId.label === 'Resi'
-                                ? 'pickup-active-nomor-resi'
-                                : 'pickup-active-scanned-code'
+                                : 'pickup-active-nomor-resi'
                             }
                             className={`font-mono font-semibold truncate ${
                               primaryId.colorTone === 'order'
                                 ? 'text-orange-300'
-                                : primaryId.colorTone === 'resi'
-                                ? 'text-emerald-300'
-                                : 'text-white'
+                                : 'text-emerald-300'
                             }`}
                           >
                             {primaryId.value}

@@ -568,8 +568,12 @@ export function resolvePolaNomorHeaderMap(
   const normalized = headerRow.map((h) => (h || '').trim().toLowerCase());
   const findIdx = (candidates: string[], fallback: number): number => {
     for (const c of candidates) {
-      const idx = normalized.findIndex((h) => h === c || h.includes(c));
-      if (idx !== -1) return idx;
+      const exactIdx = normalized.findIndex((h) => h === c);
+      if (exactIdx !== -1) return exactIdx;
+    }
+    for (const c of candidates) {
+      const subIdx = normalized.findIndex((h) => h.includes(c));
+      if (subIdx !== -1) return subIdx;
     }
     return fallback;
   };
@@ -579,9 +583,67 @@ export function resolvePolaNomorHeaderMap(
     namaPolaIdx: findIdx(['nama pola', 'nama'], 1),
     awalanIdx: findIdx(['awalan', 'prefix'], 2),
     panjangIdx: findIdx(['panjang', 'length'], 3),
-    formatIdx: findIdx(['format', 'regex', 'pola'], 4),
+    formatIdx: findIdx(['format', 'regex'], 4),
     aktifIdx: findIdx(['aktif', 'status'], 5),
   };
+}
+
+/**
+ * Memperbaiki baris "Pola Nomor" yang korup (misalnya ketika kolom `format`
+ * secara keliru berisi `namaPola` akibat pembacaan header "pola" pada Apps Script versi lama).
+ * Jika cocok dengan pola bawaan, regex aslinya dipulihkan; jika pola kustom dan `format === namaPola`,
+ * kolom `format` dikosongkan agar aturan `awalan` & `panjang` tetap bekerja.
+ */
+export function sanitizePolaNomorRows(
+  rows: PolaNomorRow[] | null | undefined
+): PolaNomorRow[] {
+  if (!Array.isArray(rows) || rows.length === 0) {
+    return DEFAULT_POLA_NOMOR_ROWS;
+  }
+
+  const defaultByName = new Map<string, PolaNomorRow>();
+  for (const def of DEFAULT_POLA_NOMOR_ROWS) {
+    defaultByName.set(def.namaPola.trim().toLowerCase(), def);
+  }
+
+  const sanitized: PolaNomorRow[] = [];
+  for (const raw of rows) {
+    if (!raw || typeof raw !== 'object') continue;
+    const jenisRaw = String(raw.jenis || '').trim().toLowerCase();
+    const jenis: 'Order' | 'Resi' =
+      jenisRaw === 'order' || jenisRaw === 'nomor order' ? 'Order' : 'Resi';
+    const namaPola = String(raw.namaPola || '').trim();
+    const awalan = String(raw.awalan || '').trim();
+    const panjang = String(raw.panjang || '').trim();
+    const rawFormat = String(raw.format || '').trim();
+    const aktifRaw = String(raw.aktif || 'Ya').trim().toLowerCase();
+    const aktif: 'Ya' | 'Tidak' =
+      aktifRaw === 'tidak' || aktifRaw === 'no' || aktifRaw === 'false'
+        ? 'Tidak'
+        : 'Ya';
+
+    let format = rawFormat;
+    const isCorruptedLabelFormat =
+      Boolean(format) &&
+      ((namaPola && format.toLowerCase() === namaPola.toLowerCase()) ||
+        defaultByName.has(format.toLowerCase()));
+
+    if (isCorruptedLabelFormat) {
+      const matchedDef = defaultByName.get(namaPola.toLowerCase());
+      format = matchedDef ? matchedDef.format : '';
+    }
+
+    sanitized.push({
+      jenis,
+      namaPola,
+      awalan,
+      panjang,
+      format,
+      aktif,
+    });
+  }
+
+  return sanitized.length > 0 ? sanitized : DEFAULT_POLA_NOMOR_ROWS;
 }
 
 /**
@@ -624,7 +686,7 @@ export function parsePolaNomorTableByHeaders(
     });
   }
 
-  return result;
+  return sanitizePolaNomorRows(result);
 }
 
 /**
@@ -3158,19 +3220,20 @@ export function shouldShowOnboardingTour(
 }
 
 export interface ActiveScanIdentifierDisplay {
-  label: 'Order' | 'Resi' | 'Kode';
+  label: 'Nomor Order' | 'Nomor Resi';
   value: string;
-  colorTone: 'order' | 'resi' | 'neutral';
+  colorTone: 'order' | 'resi';
 }
 
 /**
- * Memilih satu nomor utama yang terisi (Resi atau Order) untuk ditampilkan pada kartu overlay rekaman
- * agar tidak menampilkan dua baris sekaligus maupun baris kosong "-".
+ * Memilih satu nomor utama yang terisi ('Nomor Resi' atau 'Nomor Order') untuk ditampilkan pada kartu overlay rekaman
+ * agar langsung menampilkan jenis sesuai hasil baca scanner tanpa label generik "Kode".
  */
 export function getPrimaryRecordingIdentifier(input: {
   nomorOrder?: string | null;
   nomorResi?: string | null;
   scannedCode?: string | null;
+  polaRows?: PolaNomorRow[];
 }): ActiveScanIdentifierDisplay | null {
   const clean = (val?: string | null): string => {
     const s = String(val || '').trim();
@@ -3182,19 +3245,32 @@ export function getPrimaryRecordingIdentifier(input: {
   const scanned = clean(input.scannedCode);
 
   if (resi && !order) {
-    return { label: 'Resi', value: resi, colorTone: 'resi' };
+    return { label: 'Nomor Resi', value: resi, colorTone: 'resi' };
   }
   if (order && !resi) {
-    return { label: 'Order', value: order, colorTone: 'order' };
+    return { label: 'Nomor Order', value: order, colorTone: 'order' };
   }
   if (order && resi) {
     if (scanned && scanned.toLowerCase() === resi.toLowerCase()) {
-      return { label: 'Resi', value: resi, colorTone: 'resi' };
+      return { label: 'Nomor Resi', value: resi, colorTone: 'resi' };
     }
-    return { label: 'Order', value: order, colorTone: 'order' };
+    return { label: 'Nomor Order', value: order, colorTone: 'order' };
   }
   if (scanned) {
-    return { label: 'Kode', value: scanned, colorTone: 'neutral' };
+    const detected = detectNumberTypeByPola(
+      scanned,
+      sanitizePolaNomorRows(input.polaRows)
+    );
+    if (detected === 'nomorOrder') {
+      return { label: 'Nomor Order', value: scanned, colorTone: 'order' };
+    }
+    if (detected === 'nomorResi') {
+      return { label: 'Nomor Resi', value: scanned, colorTone: 'resi' };
+    }
+    if (/^\d{10,}$/.test(scanned)) {
+      return { label: 'Nomor Order', value: scanned, colorTone: 'order' };
+    }
+    return { label: 'Nomor Resi', value: scanned, colorTone: 'resi' };
   }
   return null;
 }

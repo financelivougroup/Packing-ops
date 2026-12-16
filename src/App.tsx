@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback, useRef } from 'react';
 import {
   Video,
   PackageCheck,
+  RotateCcw,
   FileSpreadsheet,
   CloudUpload,
   Smartphone,
@@ -28,6 +29,7 @@ import {
   buildInstantPickupRecord,
   buildPickupVideoFileName,
   detectOrderSource,
+  detectNumberTypeByPola,
   extractNormalizedCodeTokens,
   formatDurationMMSS,
   getWibDateTimeParts,
@@ -52,6 +54,8 @@ import {
   saveDevicesList,
   loadPickupRecords,
   savePickupRecords,
+  loadReturRecords,
+  saveReturRecords,
   loadOfflinePickupQueue,
   saveOfflinePickupQueue,
   OfflinePickupQueueItem,
@@ -69,6 +73,10 @@ import {
   blobSliceToBase64,
 } from './utils/storage';
 import {
+  upsertReturRecord,
+  type ReturRecord,
+} from './utils/returLogic';
+import {
   ThemeMode,
   getInitialTheme,
   applyThemeToDocument,
@@ -77,6 +85,8 @@ import {
 import { getConfiguredScriptUrl } from './config';
 import {
   buildScanStartedPayload,
+  parseUploadHttpResponse,
+  recoverStuckRecordings,
   selectRetryableRecordings,
   upsertOrderRowRealtime,
 } from './utils/gasSync';
@@ -85,13 +95,14 @@ import { AppHeader, RealtimeConnectionStatus } from './components/AppHeader';
 import { PackerSelectScreen } from './components/PackerSelectScreen';
 import { ScannerRecorderView } from './components/ScannerRecorderView';
 import { PickupView } from './components/PickupView';
+import { ReturView, type ReturSavePayload } from './components/ReturView';
 import { DataOrderView } from './components/DataOrderView';
 import { SetupGuideAndGASView } from './components/SetupGuideAndGASView';
 import type { GoogleSheetConnectionInfo } from './utils/googleSheetsSync';
 import { SpotlightTour } from './components/SpotlightTour';
 import { TourTabId } from './utils/tourGeometry';
 
-type ActiveTab = 'scanner' | 'pickup' | 'orders' | 'setup';
+type ActiveTab = 'scanner' | 'pickup' | 'retur' | 'orders' | 'setup';
 
 export function App() {
   const [theme, setTheme] = useState<ThemeMode>(() => getInitialTheme());
@@ -106,7 +117,7 @@ export function App() {
 
   const [activeTab, setActiveTab] = useState<ActiveTab>('scanner');
   const [previousMainTab, setPreviousMainTab] = useState<
-    'scanner' | 'pickup' | 'orders'
+    'scanner' | 'pickup' | 'retur' | 'orders'
   >('scanner');
   const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
   const [devicesList, setDevicesList] = useState<DaftarPerangkatRow[]>(() =>
@@ -121,6 +132,10 @@ export function App() {
   const [pickupRecords, setPickupRecords] = useState<PickupRecord[]>(() =>
     loadPickupRecords()
   );
+  const [returRecords, setReturRecords] = useState<ReturRecord[]>(() =>
+    loadReturRecords()
+  );
+  const [inspectReturId, setInspectReturId] = useState<string | null>(null);
   const [offlinePickupQueue, setOfflinePickupQueue] = useState<
     OfflinePickupQueueItem[]
   >(() => loadOfflinePickupQueue());
@@ -146,6 +161,7 @@ export function App() {
   const [rolesRealtimeTick, setRolesRealtimeTick] = useState<number>(0);
 
   const isUploadingRef = useRef(false);
+  const inFlightUploadIdsRef = useRef<Set<string>>(new Set());
   const isFlushingOfflinePickupsRef = useRef(false);
   const orderRowsRef = useRef<OrderRow[]>(orderRows);
   const pickupRecordsRef = useRef<PickupRecord[]>(pickupRecords);
@@ -544,6 +560,26 @@ export function App() {
     }
   }, [sessionToken, mergeServerPickups]);
 
+  const refreshRetursSilently = useCallback(async (): Promise<void> => {
+    if (!sessionToken) return;
+    try {
+      const res = await fetch('/api/returs', {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${sessionToken}`,
+        },
+      });
+      const data = await res.json();
+      if (res.ok && data && data.status === 'ok' && Array.isArray(data.returs)) {
+        const next = data.returs as ReturRecord[];
+        setReturRecords(next);
+        saveReturRecords(next);
+      }
+    } catch {
+      // Gunakan cache lokal jika offline
+    }
+  }, [sessionToken]);
+
   /**
    * Sinkronisasi antrean pickup offline otomatis saat koneksi pulih
    */
@@ -635,12 +671,19 @@ export function App() {
     if (!activePackerName) return;
     void refreshOrderRowsSilently();
     void refreshPickupsSilently();
+    void refreshRetursSilently();
     const intervalId = window.setInterval(() => {
       void refreshOrderRowsSilently();
       void refreshPickupsSilently();
+      void refreshRetursSilently();
     }, 5 * 60 * 1000);
     return () => window.clearInterval(intervalId);
-  }, [activePackerName, refreshOrderRowsSilently, refreshPickupsSilently]);
+  }, [
+    activePackerName,
+    refreshOrderRowsSilently,
+    refreshPickupsSilently,
+    refreshRetursSilently,
+  ]);
 
   // Listener Realtime Server-Sent Events (/api/realtime/events) untuk sinkronisasi otomatis lintas perangkat
   useEffect(() => {
@@ -692,6 +735,11 @@ export function App() {
         }
         if (nextServerPickups) {
           mergeServerPickups(nextServerPickups);
+        }
+        if (Array.isArray(payload.returs)) {
+          const nextReturs = payload.returs as ReturRecord[];
+          setReturRecords(nextReturs);
+          saveReturRecords(nextReturs);
         }
         if (Array.isArray(payload.devices) && payload.devices.length > 0) {
           syncIncomingDevicesList(payload.devices);
@@ -774,14 +822,18 @@ export function App() {
     };
   }, [flushOfflinePickupQueue]);
 
-  // Muat otomatis saat halaman Pickup, Data, atau Pengaturan dibuka
+  // Muat otomatis saat halaman Pickup, Retur, Data, atau Pengaturan dibuka
   useEffect(() => {
     if (activePackerName && activeTab === 'pickup') {
       void refreshPickupsSilently();
       void refreshOrderRowsSilently();
+    } else if (activePackerName && activeTab === 'retur') {
+      void refreshRetursSilently();
+      void refreshOrderRowsSilently();
     } else if (activePackerName && activeTab === 'orders') {
       void refreshOrderRowsSilently();
       void refreshPickupsSilently();
+      void refreshRetursSilently();
     } else if (activePackerName && activeTab === 'setup') {
       void refreshDevicesSilently();
     }
@@ -790,6 +842,7 @@ export function App() {
     activeTab,
     refreshOrderRowsSilently,
     refreshPickupsSilently,
+    refreshRetursSilently,
     refreshDevicesSilently,
   ]);
 
@@ -1129,18 +1182,26 @@ export function App() {
   const processSingleUpload = useCallback(
     async (
       rec: RecordingRecord,
-      currentSettings: AppSettings
+      currentSettings: AppSettings,
+      inlineBlob?: Blob | null
     ): Promise<boolean> => {
+      if (inFlightUploadIdsRef.current.has(rec.id)) {
+        return false;
+      }
+      inFlightUploadIdsRef.current.add(rec.id);
+
       setRecordings((prev) => {
         const updated = prev.map((r) =>
-          r.id === rec.id ? { ...r, uploadStatus: 'uploading' as const } : r
+          r.id === rec.id
+            ? { ...r, uploadStatus: 'uploading' as const, errorMessage: undefined }
+            : r
         );
         saveRecordings(updated);
         return updated;
       });
 
       try {
-        const blob = await getVideoBlobFromIdb(rec.id);
+        const blob = inlineBlob ?? (await getVideoBlobFromIdb(rec.id));
         let base64Video = '';
         let mimeType = rec.fileName.toLowerCase().endsWith('.mp4')
           ? 'video/mp4'
@@ -1180,9 +1241,14 @@ export function App() {
             });
 
             if (!chunkResp.ok) {
-              const errChunk = await chunkResp.json().catch(() => null);
+              const rawChunkErr = await chunkResp.text().catch(() => '');
+              const parsedChunkErr = parseUploadHttpResponse(
+                rawChunkErr,
+                false,
+                chunkResp.status
+              );
               throw new Error(
-                errChunk?.message ||
+                parsedChunkErr.errorMessage ||
                   `Gagal mengirim bagian video ke-${chunkIndex + 1} dari ${totalChunks}`
               );
             }
@@ -1217,14 +1283,24 @@ export function App() {
           });
         }
 
-        const data = await response.json();
+        const rawResponseText = await response.text().catch(() => '');
+        const parsedUpload = parseUploadHttpResponse(
+          rawResponseText,
+          response.ok,
+          response.status
+        );
 
-        if (data && data.status === 'ok') {
+        if (parsedUpload.ok && parsedUpload.data) {
+          const data = parsedUpload.data;
           const finalFileUrl =
-            data.fileUrl ||
+            (typeof data.fileUrl === 'string' && data.fileUrl.trim()) ||
             `https://drive.google.com/drive/search?q=${encodeURIComponent(
               latestBeforeFetch.fileName
             )}`;
+          const resolvedFolderPath =
+            typeof data.folderPath === 'string' && data.folderPath.trim()
+              ? data.folderPath.trim()
+              : latestBeforeFetch.driveFolderPath;
 
           let latestRecordState: RecordingRecord | null = null;
           setRecordings((prev) => {
@@ -1234,7 +1310,7 @@ export function App() {
                 ...r,
                 uploadStatus: 'uploaded',
                 driveFileUrl: finalFileUrl,
-                driveFolderPath: data.folderPath || r.driveFolderPath,
+                driveFolderPath: resolvedFolderPath,
                 errorMessage: undefined,
               };
               latestRecordState = nextRec;
@@ -1248,8 +1324,7 @@ export function App() {
             ...latestBeforeFetch,
             uploadStatus: 'uploaded',
             driveFileUrl: finalFileUrl,
-            driveFolderPath:
-              data.folderPath || latestBeforeFetch.driveFolderPath,
+            driveFolderPath: resolvedFolderPath,
             errorMessage: undefined,
           };
 
@@ -1301,7 +1376,9 @@ export function App() {
           playSoundFeedback('upload_ok', currentSettings.enableSound);
           return true;
         } else {
-          throw new Error(data?.message || 'Upload gagal dari respons server');
+          throw new Error(
+            parsedUpload.errorMessage || 'Upload gagal dari respons server'
+          );
         }
       } catch (err) {
         const msg =
@@ -1321,13 +1398,15 @@ export function App() {
           return updated;
         });
         return false;
+      } finally {
+        inFlightUploadIdsRef.current.delete(rec.id);
       }
     },
     [sessionToken]
   );
 
   /**
-   * Worker antrean upload latar belakang
+   * Worker antrean upload latar belakang (sekaligus memulihkan rekaman tertahan/zombie)
    */
   const runUploadQueueWorker = useCallback(
     async (forceRetryFailed = false) => {
@@ -1335,8 +1414,57 @@ export function App() {
       if (typeof navigator !== 'undefined' && !navigator.onLine) return;
 
       const currentList = loadRecordings();
-      const pendingItems = selectRetryableRecordings(
+      const activePola = loadPolaNomorRows();
+      const recovered = recoverStuckRecordings(
         currentList,
+        activePola,
+        inFlightUploadIdsRef.current,
+        detectNumberTypeByPola,
+        detectOrderSource
+      );
+
+      if (recovered.changed) {
+        setRecordings(recovered.recordings);
+        saveRecordings(recovered.recordings);
+
+        // Jika ada rekaman yang videonya sudah di Drive namun sebelumnya tertahan di "Menunggu jenis nomor"
+        // akibat pola korup, langsung kirim klasifikasinya ke Data Packing & Spreadsheet
+        for (const rec of recovered.reclassifiedUploaded) {
+          setOrderRows((prevRows) => {
+            const nextRows = upsertDataPackingRowAfterUpload(prevRows, rec);
+            saveOrderRows(nextRows);
+            return nextRows;
+          });
+          fetch('/api/data-packing/classify-unlisted', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...(sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {}),
+            },
+            body: JSON.stringify({
+              scriptUrl: getConfiguredScriptUrl(),
+              nomorOrder: rec.nomorOrder,
+              nomorResi: rec.nomorResi,
+              scannedCode: rec.scannedCode,
+              namaPacker: rec.namaPacker,
+              tanggalPacking:
+                rec.tanggalPackingStarted ||
+                getWibDateTimeParts().tanggalDDMMYYYY,
+              jamPacking:
+                rec.jamPackingStarted || (rec.jamMulai || '').slice(0, 5),
+              linkVideo:
+                rec.driveFileUrl ||
+                `https://drive.google.com/drive/search?q=${encodeURIComponent(
+                  rec.fileName
+                )}`,
+              perangkat: String(rec.perangkat ?? '').trim(),
+            }),
+          }).catch(() => {});
+        }
+      }
+
+      const pendingItems = selectRetryableRecordings(
+        recovered.recordings,
         5,
         forceRetryFailed
       );
@@ -1354,7 +1482,7 @@ export function App() {
       isUploadingRef.current = false;
       setIsUploadingQueue(false);
     },
-    [processSingleUpload]
+    [processSingleUpload, sessionToken]
   );
 
   useEffect(() => {
@@ -1650,7 +1778,8 @@ export function App() {
       ]);
 
       // Langsung unggah video ke Google Drive & perbarui Spreadsheet tanpa jeda buatan
-      void processSingleUpload(newRecord, settings);
+      // (kirim videoBlob langsung dari memori agar tidak bergantung pada baca-ulang IndexedDB)
+      void processSingleUpload(newRecord, settings, videoBlob);
     },
     [
       activePackerName,
@@ -1744,7 +1873,7 @@ export function App() {
     });
   }, []);
 
-  const pendingCount = recordings.filter(
+  const pendingRecordings = recordings.filter(
     (r) =>
       (isAdmin ||
         r.namaPacker.trim().toLowerCase() ===
@@ -1753,7 +1882,8 @@ export function App() {
         r.uploadStatus === 'uploading' ||
         r.uploadStatus === 'failed' ||
         r.awaitingTypeSelection)
-  ).length;
+  );
+  const pendingCount = pendingRecordings.length;
 
   const pendingSyncCount = pendingCount + offlinePickupQueue.length;
 
@@ -2143,6 +2273,219 @@ export function App() {
     ]
   );
 
+  /**
+   * Menyimpan bukti foto + video Retur dalam 1 Nomor Order / Resi
+   */
+  const handleSaveRetur = useCallback(
+    async (
+      payload: ReturSavePayload
+    ): Promise<{ ok: boolean; record?: ReturRecord; error?: string }> => {
+      const currentPetugas =
+        activePackerName || settings.packerName || 'Petugas';
+      const currentPerangkat = String(settings.deviceName || '').trim() || '-';
+      const recordId =
+        payload.existingRecordId ||
+        `ret_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+
+      let localVideoUrl = '';
+      if (payload.videoBlob) {
+        await saveVideoBlobToIdb(recordId, payload.videoBlob);
+        localVideoUrl = URL.createObjectURL(payload.videoBlob);
+      }
+
+      if (
+        sessionToken &&
+        (typeof navigator === 'undefined' || navigator.onLine)
+      ) {
+        try {
+          const blob = payload.videoBlob;
+          let uploadId = '';
+          let totalChunks = 0;
+          let videoBase64 = '';
+
+          if (blob && blob.size > 3 * 1024 * 1024) {
+            const chunkSize = DEFAULT_UPLOAD_CHUNK_BYTES;
+            totalChunks = computeUploadChunksCount(blob.size, chunkSize);
+            uploadId = `retup_${recordId
+              .replace(/[^a-zA-Z0-9_-]/g, '')
+              .slice(0, 24)}_${Date.now()}`;
+
+            for (let idx = 0; idx < totalChunks; idx++) {
+              const start = idx * chunkSize;
+              const end = Math.min(blob.size, start + chunkSize);
+              const chunkBase64 = await blobSliceToBase64(
+                blob.slice(start, end)
+              );
+              const chunkResp = await fetch('/api/gas-proxy/upload-chunk', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  uploadId,
+                  chunkIndex: idx,
+                  totalChunks,
+                  chunkBase64,
+                  fileName: payload.videoFileName || 'retur.mp4',
+                  mimeType: payload.videoMimeType || 'video/webm',
+                }),
+              });
+              if (!chunkResp.ok) {
+                throw new Error('Gagal mengirim bagian video retur.');
+              }
+            }
+          } else if (blob && blob.size > 0) {
+            videoBase64 = await blobToBase64(blob);
+          }
+
+          const allPhotosPayload = [
+            ...payload.retainedPhotos.map((p) => ({
+              id: p.id,
+              fileName: p.fileName,
+              url: p.url,
+              capturedAt: p.capturedAt,
+            })),
+            ...payload.newPhotos.map((p) => ({
+              id: p.id,
+              fileName: p.fileName,
+              dataUrl: p.dataUrl,
+            })),
+          ];
+
+          const res = await fetch('/api/returs', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${sessionToken}`,
+            },
+            body: JSON.stringify({
+              id: recordId,
+              scriptUrl: getConfiguredScriptUrl(),
+              nomorOrder: payload.nomorOrder,
+              nomorResi: payload.nomorResi,
+              scannedCode: payload.scannedCode,
+              kondisi: payload.kondisi,
+              catatan: payload.catatan,
+              perangkat: currentPerangkat,
+              photos: allPhotosPayload,
+              videoBase64: uploadId ? '' : videoBase64,
+              uploadId: uploadId || undefined,
+              totalChunks: uploadId ? totalChunks : undefined,
+              videoFileName: payload.videoFileName,
+              videoDurationSeconds: payload.videoDurationSeconds,
+              mimeType: payload.videoMimeType,
+            }),
+          });
+
+          const data = await res.json().catch(() => null);
+          if (res.ok && data?.status === 'ok' && data.returRecord) {
+            const savedList = Array.isArray(data.returs)
+              ? (data.returs as ReturRecord[])
+              : upsertReturRecord(returRecords, data.returRecord as ReturRecord);
+            const enrichedList = savedList.map((item) =>
+              item.id === (data.returRecord as ReturRecord).id && localVideoUrl
+                ? { ...item, localVideoUrl }
+                : item
+            );
+            setReturRecords(enrichedList);
+            saveReturRecords(enrichedList);
+            return { ok: true, record: data.returRecord as ReturRecord };
+          }
+          return {
+            ok: false,
+            error:
+              data?.message || 'Gagal menyimpan bukti retur ke server.',
+          };
+        } catch (err) {
+          return {
+            ok: false,
+            error:
+              err instanceof Error
+                ? err.message
+                : 'Gagal menghubungi server saat menyimpan retur.',
+          };
+        }
+      }
+
+      // Fallback penyimpanan lokal jika sedang offline
+      const wib = getWibDateTimeParts(new Date());
+      const offlineRec: ReturRecord = {
+        id: recordId,
+        nomorOrder: payload.nomorOrder,
+        nomorResi: payload.nomorResi,
+        scannedCode: payload.scannedCode,
+        sumber: detectOrderSource(payload.nomorOrder, payload.nomorResi),
+        kondisi: payload.kondisi,
+        catatan: payload.catatan,
+        photos: [
+          ...payload.retainedPhotos,
+          ...payload.newPhotos.map((p) => ({
+            id: p.id,
+            fileName: p.fileName,
+            url: '',
+            localDataUrl: p.dataUrl,
+            capturedAt: `${wib.tanggalDDMMYYYY} ${wib.jamMenit}`,
+          })),
+        ],
+        videoUrl: '',
+        videoFileName: payload.videoFileName,
+        videoDurationSeconds: payload.videoDurationSeconds,
+        localVideoUrl,
+        namaPetugas: currentPetugas,
+        perangkat: currentPerangkat,
+        tanggalRetur: wib.tanggalDDMMYYYY,
+        jamRetur: wib.jamMenit,
+        timestampMs: Date.now(),
+        uploadStatus: 'pending',
+      };
+      setReturRecords((prev) => {
+        const next = upsertReturRecord(prev, offlineRec);
+        saveReturRecords(next);
+        return next;
+      });
+      return { ok: true, record: offlineRec };
+    },
+    [
+      activePackerName,
+      settings.packerName,
+      settings.deviceName,
+      sessionToken,
+      returRecords,
+    ]
+  );
+
+  const handleDeleteReturPhoto = useCallback(
+    async (returId: string, photoId: string): Promise<void> => {
+      setReturRecords((prev) => {
+        const next = prev.map((r) =>
+          r.id === returId
+            ? { ...r, photos: (r.photos || []).filter((p) => p.id !== photoId) }
+            : r
+        );
+        saveReturRecords(next);
+        return next;
+      });
+      if (!sessionToken) return;
+      try {
+        const res = await fetch(
+          `/api/returs/${encodeURIComponent(returId)}/photo/${encodeURIComponent(photoId)}`,
+          {
+            method: 'DELETE',
+            headers: {
+              Authorization: `Bearer ${sessionToken}`,
+            },
+          }
+        );
+        const data = await res.json().catch(() => null);
+        if (res.ok && data?.status === 'ok' && Array.isArray(data.returs)) {
+          setReturRecords(data.returs as ReturRecord[]);
+          saveReturRecords(data.returs as ReturRecord[]);
+        }
+      } catch {
+        // ignore network error
+      }
+    },
+    [sessionToken]
+  );
+
   // JIKA BELUM LOGIN PACKER (Nama + PIN 6 Digit): Tampilkan Layar Login / Daftar Baru
   if (!activeSession || !activePackerName) {
     return (
@@ -2160,23 +2503,25 @@ export function App() {
   }
 
   const isScannerLockedViewport =
-    activeTab === 'scanner' || activeTab === 'pickup';
+    activeTab === 'scanner' || activeTab === 'pickup' || activeTab === 'retur';
 
   const pageTitleMap: Record<ActiveTab, string> = {
     scanner: 'Rekam',
     pickup: 'Pickup',
+    retur: 'Retur',
     orders: 'Data',
     setup: 'Pengaturan',
   };
 
   const navItems: Array<{
-    id: 'scanner' | 'pickup' | 'orders';
+    id: 'scanner' | 'pickup' | 'retur' | 'orders';
     label: string;
     icon: typeof Video;
     badge?: number;
   }> = [
     { id: 'scanner', label: 'Rekam', icon: Video },
     { id: 'pickup', label: 'Pickup', icon: PackageCheck },
+    { id: 'retur', label: 'Retur', icon: RotateCcw },
     {
       id: 'orders',
       label: 'Data',
@@ -2185,7 +2530,9 @@ export function App() {
     },
   ];
 
-  const handleSelectMainTab = (tabId: 'scanner' | 'pickup' | 'orders') => {
+  const handleSelectMainTab = (
+    tabId: 'scanner' | 'pickup' | 'retur' | 'orders'
+  ) => {
     if (isRecordingActive) return;
     setPreviousMainTab(tabId);
     setActiveTab(tabId);
@@ -2351,15 +2698,41 @@ export function App() {
             />
           )}
 
+          {activeTab === 'retur' && (
+            <ReturView
+              activePackerName={activePackerName}
+              settings={settings}
+              orderRows={orderRows}
+              polaRows={polaRows}
+              returRecords={returRecords}
+              onSaveRetur={handleSaveRetur}
+              onDeleteReturPhoto={handleDeleteReturPhoto}
+              onRefreshReturs={refreshRetursSilently}
+              onRecordingStateChange={setIsRecordingActive}
+              initialInspectReturId={inspectReturId}
+              onClearInitialInspect={() => setInspectReturId(null)}
+            />
+          )}
+
           {activeTab === 'orders' && (
             <DataOrderView
               orderRows={orderRows}
               pickupRecords={pickupRecords}
+              returRecords={returRecords}
               packerNamesList={packerNamesList}
               activePackerName={activePackerName}
               activePackerRole={activePackerRole}
               onRefreshData={handleRefreshDataView}
               realtimeHighlightedKeys={realtimeHighlightedKeys}
+              pendingRecordings={pendingRecordings}
+              isUploadingQueue={isUploadingQueue}
+              onRetryPendingUploads={() => void runUploadQueueWorker(true)}
+              onClassifyPendingRecord={handleUpdateManualRecord}
+              onOpenReturDetail={(returId) => {
+                setInspectReturId(returId);
+                setPreviousMainTab('retur');
+                setActiveTab('retur');
+              }}
             />
           )}
 
@@ -2388,13 +2761,13 @@ export function App() {
         </main>
       </div>
 
-      {/* Menu Bawah Mobile 3 Tab: Rekam | Pickup | Data (Tampil di < lg, sembunyi saat merekam fullscreen) */}
+      {/* Menu Bawah Mobile 4 Tab: Rekam | Pickup | Retur | Data (Tampil di < lg, sembunyi saat merekam fullscreen) */}
       {!isRecordingActive && (
         <nav
           data-testid="bottom-nav-bar"
-          className="lg:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 dark:bg-neutral-900/95 backdrop-blur border-t border-neutral-200 dark:border-neutral-800 px-2 pb-[env(safe-area-inset-bottom,0px)] select-none"
+          className="lg:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 dark:bg-neutral-900/95 backdrop-blur border-t border-neutral-200 dark:border-neutral-800 px-1.5 pb-[env(safe-area-inset-bottom,0px)] select-none"
         >
-          <div className="max-w-lg mx-auto h-14 grid grid-cols-3 gap-1.5 sm:gap-2 items-center">
+          <div className="max-w-lg mx-auto h-14 grid grid-cols-4 gap-1 items-center">
             {navItems.map((item) => {
               const Icon = item.icon;
               const isActive = activeTab === item.id;
@@ -2404,13 +2777,13 @@ export function App() {
                   type="button"
                   data-testid={`nav-tab-${item.id}`}
                   onClick={() => handleSelectMainTab(item.id)}
-                  className={`relative h-10 px-2 sm:px-3 rounded-xl flex flex-row items-center justify-center gap-1.5 sm:gap-2 text-[13px] sm:text-[14px] font-bold whitespace-nowrap transition-colors cursor-pointer ${
+                  className={`relative h-10 px-1.5 sm:px-2.5 rounded-xl flex flex-row items-center justify-center gap-1 sm:gap-1.5 text-[12px] sm:text-[13px] font-bold whitespace-nowrap transition-colors cursor-pointer ${
                     isActive
                       ? 'bg-orange-500 text-white shadow-sm'
                       : 'text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-neutral-100 hover:bg-neutral-100 dark:hover:bg-neutral-800/70'
                   }`}
                 >
-                  <Icon className="w-5 h-5 shrink-0" />
+                  <Icon className="w-4 h-4 sm:w-5 sm:h-5 shrink-0" />
                   <span className="leading-none whitespace-nowrap">
                     {item.label}
                   </span>

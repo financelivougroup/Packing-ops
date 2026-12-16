@@ -1,4 +1,4 @@
-import type { OrderRow, OrderSource, RecordingRecord } from './packingLogic';
+import type { OrderRow, OrderSource, PolaNomorRow, RecordingRecord } from './packingLogic.ts';
 
 export interface GasJsonParseResult {
   ok: boolean;
@@ -305,4 +305,130 @@ export function buildAlignedByteRanges(
     offset = end + 1;
   }
   return ranges;
+}
+
+export interface RecoveredRecordingsResult {
+  recordings: RecordingRecord[];
+  changed: boolean;
+  reclassifiedUploaded: RecordingRecord[];
+}
+
+/**
+ * Memulihkan antrean rekaman yang tertahan setelah reload/redeploy:
+ * 1. Rekaman dengan status 'uploading' yang tidak sedang aktif diproses dikembalikan ke 'pending'.
+ * 2. Rekaman dengan `awaitingTypeSelection: true` (mis. akibat pola nomor sebelumnya korup)
+ *    dievaluasi ulang dengan `polaRows` yang sehat; jika kini dikenali sebagai Nomor Order / Resi,
+ *    otomatis diklasifikasi dan dikembalikan di `reclassifiedUploaded` bila videonya sudah di Drive.
+ */
+export function recoverStuckRecordings(
+  recordings: RecordingRecord[],
+  polaRows: PolaNomorRow[],
+  activeInFlightIds: ReadonlySet<string> = new Set(),
+  detectTypeFn?: (code: string, rows: PolaNomorRow[]) => 'nomorOrder' | 'nomorResi' | 'unknown',
+  detectSourceFn?: (nomorOrder?: string, nomorResi?: string) => OrderSource
+): RecoveredRecordingsResult {
+  let changed = false;
+  const reclassifiedUploaded: RecordingRecord[] = [];
+
+  const next = recordings.map((rec) => {
+    let updated = rec;
+
+    if (rec.uploadStatus === 'uploading' && !activeInFlightIds.has(rec.id)) {
+      updated = {
+        ...updated,
+        uploadStatus: 'pending',
+      };
+      changed = true;
+    }
+
+    if (updated.awaitingTypeSelection && detectTypeFn) {
+      const candidateCode = String(
+        updated.scannedCode || updated.nomorOrder || updated.nomorResi || ''
+      ).trim();
+      if (candidateCode && candidateCode !== '-') {
+        const detected = detectTypeFn(candidateCode, polaRows);
+        if (detected === 'nomorOrder' || detected === 'nomorResi') {
+          const nextOrder =
+            detected === 'nomorOrder' ? candidateCode : updated.nomorOrder || '';
+          const nextResi =
+            detected === 'nomorResi' ? candidateCode : updated.nomorResi || '';
+          updated = {
+            ...updated,
+            nomorOrder: nextOrder,
+            nomorResi: nextResi,
+            sumber: detectSourceFn
+              ? detectSourceFn(nextOrder, nextResi)
+              : updated.sumber,
+            awaitingTypeSelection: false,
+          };
+          changed = true;
+          if (updated.uploadStatus === 'uploaded') {
+            reclassifiedUploaded.push(updated);
+          }
+        }
+      }
+    }
+
+    return updated;
+  });
+
+  return {
+    recordings: next,
+    changed,
+    reclassifiedUploaded,
+  };
+}
+
+/**
+ * Membaca respons JSON dari endpoint upload secara aman agar respons HTML error
+ * (seperti HTTP 413 / 502 / 504 dari reverse proxy) menghasilkan pesan yang jelas.
+ */
+export function parseUploadHttpResponse(
+  rawText: string,
+  httpOk: boolean,
+  httpStatus: number
+): { ok: boolean; data: Record<string, unknown> | null; errorMessage?: string } {
+  const trimmed = String(rawText || '').trim();
+  if (trimmed) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const record = parsed as Record<string, unknown>;
+        if (httpOk && record.status === 'ok') {
+          return { ok: true, data: record };
+        }
+        return {
+          ok: false,
+          data: record,
+          errorMessage:
+            typeof record.message === 'string' && record.message.trim()
+              ? record.message.trim()
+              : `Upload gagal dari server (HTTP ${httpStatus}).`,
+        };
+      }
+    } catch {
+      // Non-JSON response (e.g., nginx/openresty HTML error page)
+    }
+  }
+
+  if (httpStatus === 413) {
+    return {
+      ok: false,
+      data: null,
+      errorMessage:
+        'Ukuran bagian video terlalu besar untuk server (HTTP 413). Aplikasi akan mencoba mengirim ulang secara bertahap.',
+    };
+  }
+  if (httpStatus === 502 || httpStatus === 503 || httpStatus === 504) {
+    return {
+      ok: false,
+      data: null,
+      errorMessage: `Server atau Google Drive sedang sibuk / timeout (HTTP ${httpStatus}). Coba kirim ulang.`,
+    };
+  }
+  return {
+    ok: false,
+    data: null,
+    errorMessage: `Respons server tidak valid saat mengunggah video (HTTP ${httpStatus}).`,
+  };
 }

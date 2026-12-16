@@ -1505,55 +1505,65 @@ describe('PackBukti - Ketentuan Label Shopee & Deteksi Otomatis Pola Nomor', () 
     assert.equal(shouldShowOnboardingTour('', false, false), false);
   });
 
-  it('Menampilkan hanya 1 kolom Order atau Resi yang terisi pada kartu overlay rekaman', () => {
-    // Hanya Resi terisi -> tampil Resi saja
+  it('Menampilkan langsung label Nomor Order atau Nomor Resi sesuai hasil scanner pada kartu overlay rekaman', () => {
+    // Hanya Resi terisi -> tampil Nomor Resi
     assert.deepEqual(
       getPrimaryRecordingIdentifier({
         nomorOrder: '',
         nomorResi: 'SPXID06837445884C',
         scannedCode: 'SPXID06837445884C',
       }),
-      { label: 'Resi', value: 'SPXID06837445884C', colorTone: 'resi' }
+      { label: 'Nomor Resi', value: 'SPXID06837445884C', colorTone: 'resi' }
     );
 
-    // Hanya Order terisi (Resi "-") -> tampil Order saja
+    // Hanya Order terisi (Resi "-") -> tampil Nomor Order
     assert.deepEqual(
       getPrimaryRecordingIdentifier({
         nomorOrder: '261212MM4XW3VR',
         nomorResi: '-',
         scannedCode: '261212MM4XW3VR',
       }),
-      { label: 'Order', value: '261212MM4XW3VR', colorTone: 'order' }
+      { label: 'Nomor Order', value: '261212MM4XW3VR', colorTone: 'order' }
     );
 
-    // Keduanya terisi tapi user scan Resi -> tampil Resi
+    // Keduanya terisi tapi user scan Resi -> tampil Nomor Resi
     assert.deepEqual(
       getPrimaryRecordingIdentifier({
         nomorOrder: '261212MM4XW3VR',
         nomorResi: 'SPXID06837445884C',
         scannedCode: 'spxid06837445884c',
       }),
-      { label: 'Resi', value: 'SPXID06837445884C', colorTone: 'resi' }
+      { label: 'Nomor Resi', value: 'SPXID06837445884C', colorTone: 'resi' }
     );
 
-    // Keduanya terisi dan user scan Order -> tampil Order
+    // Keduanya terisi dan user scan Order -> tampil Nomor Order
     assert.deepEqual(
       getPrimaryRecordingIdentifier({
         nomorOrder: '261212MM4XW3VR',
         nomorResi: 'SPXID06837445884C',
         scannedCode: '261212MM4XW3VR',
       }),
-      { label: 'Order', value: '261212MM4XW3VR', colorTone: 'order' }
+      { label: 'Nomor Order', value: '261212MM4XW3VR', colorTone: 'order' }
     );
 
-    // Jenis belum diketahui -> tampil Kode
+    // Hanya scannedCode (otomatis deteksi resi SPX tanpa label "Kode")
     assert.deepEqual(
       getPrimaryRecordingIdentifier({
         nomorOrder: '',
         nomorResi: '',
-        scannedCode: 'ABC999',
+        scannedCode: 'SPXID06904542499C',
       }),
-      { label: 'Kode', value: 'ABC999', colorTone: 'neutral' }
+      { label: 'Nomor Resi', value: 'SPXID06904542499C', colorTone: 'resi' }
+    );
+
+    // Hanya scannedCode (otomatis deteksi Order Shopee tanpa label "Kode")
+    assert.deepEqual(
+      getPrimaryRecordingIdentifier({
+        nomorOrder: '',
+        nomorResi: '',
+        scannedCode: '261126AN0XTT7G',
+      }),
+      { label: 'Nomor Order', value: '261126AN0XTT7G', colorTone: 'order' }
     );
 
     // Semua kosong -> null

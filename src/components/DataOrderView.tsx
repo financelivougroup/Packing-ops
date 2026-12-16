@@ -13,6 +13,7 @@ import {
   RotateCcw,
   RefreshCw,
   AlertCircle,
+  CloudUpload,
 } from 'lucide-react';
 import {
   OrderRow,
@@ -20,6 +21,7 @@ import {
   PackerRole,
   PickupRecord,
   PickupStatusFilter,
+  RecordingRecord,
   EMPTY_DATA_FILTER_CRITERIA,
   formatDateStringToDDMMYYYY,
   formatTimeStringToHHMM,
@@ -29,16 +31,30 @@ import {
   resolveOrderRowSource,
   getOrderRowStableKey,
 } from '../utils/packingLogic';
+import {
+  findReturForOrderRow,
+  type ReturRecord,
+} from '../utils/returLogic';
 import { SourceBadge } from './SourceBadge';
 
 interface DataOrderViewProps {
   orderRows: OrderRow[];
   pickupRecords: PickupRecord[];
+  returRecords?: ReturRecord[];
   packerNamesList: string[];
   activePackerName: string;
   activePackerRole: PackerRole;
   onRefreshData: () => Promise<boolean>;
   realtimeHighlightedKeys?: string[];
+  pendingRecordings?: RecordingRecord[];
+  isUploadingQueue?: boolean;
+  onRetryPendingUploads?: () => void;
+  onClassifyPendingRecord?: (
+    recordId: string,
+    nomorOrder: string,
+    nomorResi: string
+  ) => void;
+  onOpenReturDetail?: (returId: string) => void;
 }
 
 const formatYmdDisplay = (ymd: string): string => {
@@ -50,11 +66,17 @@ const formatYmdDisplay = (ymd: string): string => {
 export const DataOrderView: React.FC<DataOrderViewProps> = ({
   orderRows,
   pickupRecords,
+  returRecords = [],
   packerNamesList,
   activePackerName,
   activePackerRole,
   onRefreshData,
   realtimeHighlightedKeys = [],
+  pendingRecordings = [],
+  isUploadingQueue = false,
+  onRetryPendingUploads,
+  onClassifyPendingRecord,
+  onOpenReturDetail,
 }) => {
   const [searchTerm, setSearchTerm] = useState('');
   const [pickupFilter, setPickupFilter] = useState<PickupStatusFilter>('all');
@@ -324,6 +346,115 @@ export const DataOrderView: React.FC<DataOrderViewProps> = ({
       data-testid="data-order-view"
       className="w-full flex flex-col gap-3.5"
     >
+      {/* Panel Antrean Upload Tertahan / Gagal / Menunggu Jenis Nomor */}
+      {pendingRecordings.length > 0 && (
+        <div
+          data-testid="pending-uploads-banner"
+          className="rounded-2xl border border-amber-400/60 dark:border-amber-500/40 bg-amber-50 dark:bg-amber-950/35 p-3.5 space-y-2.5"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <CloudUpload className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+              <div className="min-w-0">
+                <p className="text-xs font-bold text-amber-950 dark:text-amber-100">
+                  {pendingRecordings.length} rekaman belum selesai tersinkron ke Drive & Spreadsheet
+                </p>
+              </div>
+            </div>
+            {onRetryPendingUploads && (
+              <button
+                type="button"
+                data-testid="retry-pending-uploads-btn"
+                disabled={isUploadingQueue}
+                onClick={onRetryPendingUploads}
+                className="h-8 px-3 rounded-lg bg-orange-600 hover:bg-orange-500 disabled:opacity-60 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition-colors shrink-0"
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 ${isUploadingQueue ? 'animate-spin' : ''}`}
+                />
+                <span>{isUploadingQueue ? 'Mengunggah...' : 'Kirim Ulang Sekarang'}</span>
+              </button>
+            )}
+          </div>
+
+          <div className="space-y-1.5">
+            {pendingRecordings.slice(0, 5).map((rec) => {
+              const codeLabel =
+                rec.nomorOrder || rec.nomorResi || rec.scannedCode || rec.fileName;
+              const statusLabel = rec.awaitingTypeSelection
+                ? 'Menunggu pilih jenis nomor'
+                : rec.uploadStatus === 'failed'
+                ? 'Gagal unggah'
+                : rec.uploadStatus === 'uploading'
+                ? 'Sedang mengunggah...'
+                : 'Menunggu antrean';
+              return (
+                <div
+                  key={rec.id}
+                  data-testid="pending-upload-item"
+                  className="rounded-xl bg-white/90 dark:bg-neutral-900/90 border border-amber-300/60 dark:border-amber-500/30 px-3 py-2 flex flex-col gap-1.5"
+                >
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span className="font-mono font-bold text-neutral-900 dark:text-white truncate">
+                      {codeLabel}
+                    </span>
+                    <span
+                      className={`text-[10px] font-bold px-2 py-0.5 rounded shrink-0 ${
+                        rec.uploadStatus === 'failed'
+                          ? 'bg-red-100 dark:bg-red-500/20 text-red-700 dark:text-red-300'
+                          : 'bg-amber-100 dark:bg-amber-500/20 text-amber-800 dark:text-amber-300'
+                      }`}
+                    >
+                      {statusLabel}
+                    </span>
+                  </div>
+                  {rec.errorMessage && (
+                    <p
+                      data-testid="pending-upload-error"
+                      className="text-[11px] text-red-700 dark:text-red-300 leading-snug"
+                    >
+                      {rec.errorMessage}
+                    </p>
+                  )}
+                  {rec.awaitingTypeSelection && onClassifyPendingRecord && (
+                    <div className="grid grid-cols-2 gap-1.5 pt-0.5">
+                      <button
+                        type="button"
+                        data-testid="pending-select-order-btn"
+                        onClick={() =>
+                          onClassifyPendingRecord(
+                            rec.id,
+                            rec.scannedCode || codeLabel,
+                            ''
+                          )
+                        }
+                        className="h-8 rounded-lg bg-orange-500/15 hover:bg-orange-500/25 border border-orange-500/40 text-orange-700 dark:text-orange-300 font-bold text-[11px] cursor-pointer"
+                      >
+                        Simpan sbg Nomor Order
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="pending-select-resi-btn"
+                        onClick={() =>
+                          onClassifyPendingRecord(
+                            rec.id,
+                            '',
+                            rec.scannedCode || codeLabel
+                          )
+                        }
+                        className="h-8 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-700 dark:text-emerald-300 font-bold text-[11px] cursor-pointer"
+                      >
+                        Simpan sbg Nomor Resi
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       {/* Baris Kontrol Utama: Pencarian Ringkas + Tombol Filter + Tombol Refresh + Status Pickup */}
       <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-2.5">
         {/* Kiri: Kolom Cari + Tombol Filter + Tombol Ikon Segarkan (sebaris di desktop & HP) */}
@@ -791,6 +922,29 @@ export const DataOrderView: React.FC<DataOrderViewProps> = ({
                     )}
                   </div>
                 )}
+
+                {(() => {
+                  const retur = findReturForOrderRow(row, returRecords);
+                  if (!retur) return null;
+                  const pCount = retur.photos?.length || 0;
+                  const hasVid = Boolean(retur.localVideoUrl || retur.videoUrl);
+                  return (
+                    <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-neutral-100 dark:border-neutral-800 text-[11px]">
+                      <span className="text-neutral-600 dark:text-neutral-300 font-medium">
+                        Retur: {pCount} foto{hasVid ? ' · Video' : ''}
+                      </span>
+                      {onOpenReturDetail && (
+                        <button
+                          type="button"
+                          onClick={() => onOpenReturDetail(retur.id)}
+                          className="text-orange-600 dark:text-orange-400 font-semibold hover:underline cursor-pointer"
+                        >
+                          Lihat Bukti Retur
+                        </button>
+                      )}
+                    </div>
+                  );
+                })()}
               </div>
             );
           })
@@ -836,13 +990,16 @@ export const DataOrderView: React.FC<DataOrderViewProps> = ({
                 <th className="py-3 px-2 xl:px-2.5 font-bold whitespace-nowrap">
                   Waktu Pickup
                 </th>
+                <th className="py-3 px-2 xl:px-2.5 font-bold whitespace-nowrap">
+                  Bukti Retur
+                </th>
               </tr>
             </thead>
             <tbody className="divide-y divide-neutral-200/80 dark:divide-neutral-800/80 text-xs">
               {filteredRows.length === 0 ? (
                 <tr>
                   <td
-                    colSpan={10}
+                    colSpan={11}
                     className="py-12 text-center text-neutral-500 dark:text-neutral-400"
                   >
                     Tidak ada data packing yang cocok.
@@ -960,6 +1117,28 @@ export const DataOrderView: React.FC<DataOrderViewProps> = ({
                               </a>
                             )}
                         </div>
+                      </td>
+                      <td className="py-2.5 px-2 xl:px-2.5 whitespace-nowrap">
+                        {(() => {
+                          const retur = findReturForOrderRow(row, returRecords);
+                          if (!retur) {
+                            return <span className="text-neutral-400">-</span>;
+                          }
+                          const pCount = retur.photos?.length || 0;
+                          const hasVid = Boolean(retur.localVideoUrl || retur.videoUrl);
+                          return (
+                            <button
+                              type="button"
+                              data-testid={`data-row-retur-btn-${retur.id}`}
+                              onClick={() => onOpenReturDetail?.(retur.id)}
+                              className="inline-flex items-center gap-1 text-orange-600 dark:text-orange-400 hover:underline font-semibold cursor-pointer tabular-nums"
+                            >
+                              <span>
+                                {pCount} Foto{hasVid ? ' · Video' : ''}
+                              </span>
+                            </button>
+                          );
+                        })()}
                       </td>
                     </tr>
                   );

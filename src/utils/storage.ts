@@ -20,7 +20,9 @@ import {
   LogKejadianEntry,
   PickupRecord,
   normalizePackerRole,
+  sanitizePolaNomorRows,
 } from './packingLogic';
+import type { ReturRecord } from './returLogic';
 import { isIOSDevice, isStandalonePwa } from './hardware';
 
 const STORAGE_KEY_ORDERS = 'packbukti_order_rows_v3';
@@ -31,6 +33,7 @@ const STORAGE_KEY_SETTINGS = 'packbukti_settings_v5';
 const STORAGE_KEY_PACKER_LIST = 'packbukti_packer_names_v2';
 const STORAGE_KEY_LOG_KEJADIAN = 'packbukti_log_kejadian_v1';
 const STORAGE_KEY_PICKUPS = 'packbukti_pickup_records_v1';
+const STORAGE_KEY_RETURS = 'packbukti_retur_records_v1';
 const STORAGE_KEY_OFFLINE_PICKUP_QUEUE = 'packbukti_offline_pickup_queue_v1';
 const STORAGE_KEY_ONBOARDING_MAP = 'packbukti_onboarding_completed_v1';
 const SESSION_KEY_ACTIVE_PACKER = 'packbukti_active_packer_session_v2';
@@ -204,7 +207,7 @@ export function loadPolaNomorRows(): PolaNomorRow[] {
     if (!raw) return DEFAULT_POLA_NOMOR_ROWS;
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) && parsed.length > 0
-      ? parsed
+      ? sanitizePolaNomorRows(parsed)
       : DEFAULT_POLA_NOMOR_ROWS;
   } catch {
     return DEFAULT_POLA_NOMOR_ROWS;
@@ -213,7 +216,9 @@ export function loadPolaNomorRows(): PolaNomorRow[] {
 
 export function savePolaNomorRows(rows: PolaNomorRow[]): PolaNomorRow[] {
   const validRows =
-    Array.isArray(rows) && rows.length > 0 ? rows : DEFAULT_POLA_NOMOR_ROWS;
+    Array.isArray(rows) && rows.length > 0
+      ? sanitizePolaNomorRows(rows)
+      : DEFAULT_POLA_NOMOR_ROWS;
   try {
     localStorage.setItem(STORAGE_KEY_POLA_NOMOR, JSON.stringify(validRows));
   } catch {
@@ -316,6 +321,46 @@ export function savePickupRecords(records: PickupRecord[]): void {
     localStorage.setItem(STORAGE_KEY_PICKUPS, JSON.stringify(serializable));
   } catch {
     // ignore
+  }
+}
+
+export function loadReturRecords(): ReturRecord[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_RETURS);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.map((item) => ({
+      ...item,
+      photos: Array.isArray(item?.photos) ? item.photos : [],
+      videoUrl: typeof item?.videoUrl === 'string' ? item.videoUrl : '',
+      videoFileName:
+        typeof item?.videoFileName === 'string' ? item.videoFileName : '',
+      videoDurationSeconds: Number(item?.videoDurationSeconds) || 0,
+      uploadStatus:
+        item?.uploadStatus === 'pending' || item?.uploadStatus === 'failed'
+          ? item.uploadStatus
+          : 'synced',
+    }));
+  } catch {
+    return [];
+  }
+}
+
+export function saveReturRecords(records: ReturRecord[]): void {
+  try {
+    const serializable = records.map(({ localVideoUrl, photos, ...rest }) => ({
+      ...rest,
+      localVideoUrl: localVideoUrl?.startsWith('blob:') ? '' : localVideoUrl,
+      photos: (photos || []).map(({ localDataUrl, ...pRest }) => ({
+        ...pRest,
+        // Simpan localDataUrl hanya bila url server/drive belum ada
+        localDataUrl: pRest.url ? undefined : localDataUrl,
+      })),
+    }));
+    localStorage.setItem(STORAGE_KEY_RETURS, JSON.stringify(serializable));
+  } catch {
+    // ignore quota errors
   }
 }
 

@@ -1384,28 +1384,6 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
   }, [isRecording]);
 
   /**
-   * Pilihan jenis nomor pada panel info saat jenis nomor "tidak dikenal" (sedang merekam)
-   */
-  const handleSelectUnknownTypeDuringRecording = (
-    chosenType: 'nomorOrder' | 'nomorResi'
-  ) => {
-    const current = activeOrderRef.current;
-    if (!current) return;
-
-    const code = current.scannedCode;
-    const updatedOrder: MatchedOrder = {
-      ...current,
-      nomorOrder: chosenType === 'nomorOrder' ? code : '',
-      nomorResi: chosenType === 'nomorResi' ? code : '',
-      needsTypeSelection: false,
-      detectedType: chosenType,
-    };
-
-    setActiveOrder(updatedOrder);
-    activeOrderRef.current = updatedOrder;
-  };
-
-  /**
    * Pilihan jenis nomor untuk rekaman yang sudah berhenti dengan status "Menunggu jenis nomor"
    */
   const handleSelectUnknownTypeOnLastRecording = (
@@ -2496,27 +2474,27 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
                         nomorOrder: activeOrder.nomorOrder,
                         nomorResi: activeOrder.nomorResi,
                         scannedCode: activeOrder.scannedCode,
+                        polaRows,
                       });
                       if (!primaryId) return null;
                       return (
                         <div className="flex items-center justify-between gap-2 text-xs drop-shadow-[0_1px_1.5px_rgba(0,0,0,0.55)]">
-                          <span className="text-white/80 font-medium shrink-0">
+                          <span
+                            data-testid="active-identifier-label"
+                            className="text-white/80 font-medium shrink-0"
+                          >
                             {primaryId.label}
                           </span>
                           <span
                             data-testid={
-                              primaryId.label === 'Order'
+                              primaryId.label === 'Nomor Order'
                                 ? 'active-nomor-order'
-                                : primaryId.label === 'Resi'
-                                ? 'active-nomor-resi'
-                                : 'active-scanned-code'
+                                : 'active-nomor-resi'
                             }
                             className={`font-mono font-semibold truncate ${
                               primaryId.colorTone === 'order'
                                 ? 'text-orange-300'
-                                : primaryId.colorTone === 'resi'
-                                ? 'text-emerald-300'
-                                : 'text-white'
+                                : 'text-emerald-300'
                             }`}
                           >
                             {primaryId.value}
@@ -2623,34 +2601,6 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
                         )}
                       </button>
                     </div>
-
-                    {activeOrder.needsTypeSelection && (
-                      <div
-                        data-testid="unknown-type-inline-panel"
-                        className="pt-1.5 border-t border-white/20 grid grid-cols-2 gap-1.5"
-                      >
-                        <button
-                          type="button"
-                          data-testid="panel-select-nomor-order"
-                          onClick={() =>
-                            handleSelectUnknownTypeDuringRecording('nomorOrder')
-                          }
-                          className="h-8 px-2 rounded-lg bg-orange-500/30 hover:bg-orange-500/45 border border-orange-300/70 text-orange-100 font-semibold text-[11px] cursor-pointer truncate"
-                        >
-                          Nomor Order
-                        </button>
-                        <button
-                          type="button"
-                          data-testid="panel-select-nomor-resi"
-                          onClick={() =>
-                            handleSelectUnknownTypeDuringRecording('nomorResi')
-                          }
-                          className="h-8 px-2 rounded-lg bg-emerald-500/30 hover:bg-emerald-500/45 border border-emerald-300/70 text-emerald-100 font-semibold text-[11px] cursor-pointer truncate"
-                        >
-                          Nomor Resi
-                        </button>
-                      </div>
-                    )}
                   </div>
 
                   {/* Tombol Stop Kecil Sebaris */}

@@ -6,12 +6,22 @@ import {
   DRIVE_RESUMABLE_CHUNK_GRANULARITY,
   isExternalGasUrl,
   parseGasResponseJson,
+  parseUploadHttpResponse,
+  recoverStuckRecordings,
   resolveEffectiveGasScriptUrl,
   sanitizeVideoMimeType,
   selectRetryableRecordings,
   upsertOrderRowRealtime,
 } from './gasSync';
-import type { OrderRow, RecordingRecord } from './packingLogic';
+import {
+  DEFAULT_POLA_NOMOR_ROWS,
+  detectNumberTypeByPola,
+  detectOrderSource,
+  sanitizePolaNomorRows,
+  type OrderRow,
+  type PolaNomorRow,
+  type RecordingRecord,
+} from './packingLogic';
 
 test('resolveEffectiveGasScriptUrl falls back to runtime env when client sends /api/gas-webapp', () => {
   const realGas = 'https://script.google.com/macros/s/AKfycb123456/exec';
@@ -179,4 +189,92 @@ test('buildAlignedByteRanges guarantees every non-final chunk is a multiple of 2
       assert.ok(len > 0);
     }
   }
+});
+
+test('sanitizePolaNomorRows heals corrupted GAS rows where format equals namaPola', () => {
+  // Exact payload returned by older GAS readPolaNomorRows where findColumnIndexByHeader matched "Nama Pola"
+  const corruptedFromGas: PolaNomorRow[] = DEFAULT_POLA_NOMOR_ROWS.map((row) => ({
+    ...row,
+    format: row.namaPola,
+  }));
+
+  // Before sanitizing, real barcodes fail to detect
+  assert.equal(detectNumberTypeByPola('SPXID049281726', corruptedFromGas), 'unknown');
+  assert.equal(detectNumberTypeByPola('261126AN0XTT7G', corruptedFromGas), 'unknown');
+
+  const healed = sanitizePolaNomorRows(corruptedFromGas);
+  assert.equal(detectNumberTypeByPola('SPXID049281726', healed), 'nomorResi');
+  assert.equal(detectNumberTypeByPola('JX5910284912', healed), 'nomorResi');
+  assert.equal(detectNumberTypeByPola('261126AN0XTT7G', healed), 'nomorOrder');
+  assert.equal(detectNumberTypeByPola('587265943645882362', healed), 'nomorOrder');
+});
+
+test('recoverStuckRecordings converts zombie uploading to pending and auto-classifies awaitingTypeSelection', () => {
+  const mk = (overrides: Partial<RecordingRecord>): RecordingRecord => ({
+    id: 'r1',
+    tanggal: '2026-12-14',
+    jamMulai: '10:00:00',
+    jamSelesai: '10:00:10',
+    durasiDetik: 10,
+    durasiFormatted: '00:10',
+    namaPacker: 'Andi',
+    nomorOrder: '',
+    nomorResi: '',
+    scannedCode: 'SPXID049281726',
+    uploadStatus: 'uploading',
+    awaitingTypeSelection: false,
+    driveFileUrl: '',
+    driveFolderPath: '',
+    fileName: 'clip.mp4',
+    perangkat: 'HP-Gudang-01',
+    version: 1,
+    isManualInput: false,
+    retryCount: 0,
+    ...overrides,
+  });
+
+  const zombie = mk({ id: 'z1', nomorResi: 'SPXID111222333', uploadStatus: 'uploading' });
+  const inFlight = mk({ id: 'active1', nomorResi: 'SPXID444555666', uploadStatus: 'uploading' });
+  const trappedUploaded = mk({
+    id: 'trap1',
+    scannedCode: '261126AN0XTT7G',
+    uploadStatus: 'uploaded',
+    driveFileUrl: 'https://drive.google.com/file/d/VID1/view',
+    awaitingTypeSelection: true,
+  });
+
+  const res = recoverStuckRecordings(
+    [zombie, inFlight, trappedUploaded],
+    DEFAULT_POLA_NOMOR_ROWS,
+    new Set(['active1']),
+    detectNumberTypeByPola,
+    detectOrderSource
+  );
+
+  assert.equal(res.changed, true);
+  assert.equal(res.recordings[0].uploadStatus, 'pending');
+  assert.equal(res.recordings[1].uploadStatus, 'uploading');
+  assert.equal(res.recordings[2].awaitingTypeSelection, false);
+  assert.equal(res.recordings[2].nomorOrder, '261126AN0XTT7G');
+  assert.equal(res.recordings[2].sumber, 'Shopee');
+  assert.equal(res.reclassifiedUploaded.length, 1);
+  assert.equal(res.reclassifiedUploaded[0].id, 'trap1');
+});
+
+test('parseUploadHttpResponse handles valid JSON, error JSON, and proxy HTML errors cleanly', () => {
+  const ok = parseUploadHttpResponse(
+    JSON.stringify({ status: 'ok', fileUrl: 'https://drive.google.com/file/d/X/view' }),
+    true,
+    200
+  );
+  assert.equal(ok.ok, true);
+  assert.equal(ok.data?.fileUrl, 'https://drive.google.com/file/d/X/view');
+
+  const html413 = parseUploadHttpResponse('<html>413 Request Entity Too Large</html>', false, 413);
+  assert.equal(html413.ok, false);
+  assert.match(html413.errorMessage || '', /413/);
+
+  const html502 = parseUploadHttpResponse('<html>502 Bad Gateway</html>', false, 502);
+  assert.equal(html502.ok, false);
+  assert.match(html502.errorMessage || '', /502/);
 });

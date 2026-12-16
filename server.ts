@@ -36,6 +36,8 @@ import {
   buildPickupVideoFileName,
   extractNormalizedCodeTokens,
   detectOrderSource,
+  detectNumberTypeByPola,
+  sanitizePolaNomorRows,
   type OrderSource,
   type RecordingRecord,
 } from './src/utils/packingLogic.ts';
@@ -57,6 +59,8 @@ import {
   parsePackingRowsFromSheetValues,
   serializePickupRowsToSheetValues,
   parsePickupRowsFromSheetValues,
+  serializeReturRowsToSheetValues,
+  parseReturRowsFromSheetValues,
   serializePackersToSheetValues,
   parsePackersFromSheetValues,
   serializeDevicesToSheetValues,
@@ -67,9 +71,18 @@ import {
   parseOnboardingFromSheetValues,
   mergePackingRowsInitial,
   mergePickupRowsInitial,
+  mergeReturRowsInitial,
   computeSyncFingerprint,
   type GoogleSheetConnectionInfo,
 } from './src/utils/googleSheetsSync.ts';
+import {
+  buildReturPhotoFileName,
+  buildReturVideoFileName,
+  upsertReturRecord,
+  type ReturCondition,
+  type ReturPhotoItem,
+  type ReturRecord,
+} from './src/utils/returLogic.ts';
 import {
   parseAndValidateImageDataUrl,
   sanitizePackingItem,
@@ -535,7 +548,9 @@ interface ServerPickupRecord {
 }
 
 const serverPickupRecords: ServerPickupRecord[] = [];
+const serverReturRecords: ReturRecord[] = [];
 const PICKUP_VIDEO_TMP_ROOT = path.join(os.tmpdir(), 'packbukti_pickup_videos');
+const RETUR_MEDIA_TMP_ROOT = path.join(os.tmpdir(), 'packbukti_retur_media');
 const PERSISTENT_DB_PATH = path.join(os.tmpdir(), 'packbukti_realtime_db_v1.json');
 
 // Akun yang sudah ada sebelumnya dianggap sudah menyelesaikan panduan awal
@@ -640,6 +655,7 @@ function getCurrentServerFingerprint(): string {
   return computeSyncFingerprint({
     orders: serverDataPackingRows,
     pickups: serverPickupRecords,
+    returs: serverReturRecords,
     packers: serverDaftarPacker,
     devices: serverDaftarPerangkat,
     patterns: serverPolaNomorRows,
@@ -752,6 +768,7 @@ async function ensurePackBuktiSheetTabs(
 const SHEET_RANGES_FOR_SYNC = [
   `'${SHEET_TABS.DATA_PACKING}'!A:G`,
   `'${SHEET_TABS.DATA_PICKUP}'!A:I`,
+  `'${SHEET_TABS.DATA_RETUR}'!A:K`,
   `'${SHEET_TABS.DAFTAR_PACKER}'!A:H`,
   `'${SHEET_TABS.DAFTAR_PERANGKAT}'!A:C`,
   `'${SHEET_TABS.POLA_NOMOR}'!A:F`,
@@ -799,6 +816,10 @@ async function pushAllTabsToGoogleSheet(
           {
             range: `'${SHEET_TABS.DATA_PICKUP}'!A1`,
             values: serializePickupRowsToSheetValues(serverPickupRecords),
+          },
+          {
+            range: `'${SHEET_TABS.DATA_RETUR}'!A1`,
+            values: serializeReturRowsToSheetValues(serverReturRecords),
           },
           {
             range: `'${SHEET_TABS.DAFTAR_PACKER}'!A1`,
@@ -867,15 +888,17 @@ async function pullAllTabsFromGoogleSheet(
   const ranges = data.valueRanges || [];
   const rawPacking = ranges[0]?.values;
   const rawPickup = ranges[1]?.values;
-  const rawPackers = ranges[2]?.values;
-  const rawDevices = ranges[3]?.values;
-  const rawPatterns = ranges[4]?.values;
-  const rawOnboarding = ranges[5]?.values;
+  const rawRetur = ranges[2]?.values;
+  const rawPackers = ranges[3]?.values;
+  const rawDevices = ranges[4]?.values;
+  const rawPatterns = ranges[5]?.values;
+  const rawOnboarding = ranges[6]?.values;
 
   const beforeFp = getCurrentServerFingerprint();
 
   const parsedPacking = parsePackingRowsFromSheetValues(rawPacking);
   const parsedPickup = parsePickupRowsFromSheetValues(rawPickup);
+  const parsedRetur = parseReturRowsFromSheetValues(rawRetur);
   const parsedPackers = parsePackersFromSheetValues(rawPackers, serverDaftarPacker);
   const parsedDevices = parseDevicesFromSheetValues(rawDevices);
   const parsedPatterns = parsePolaFromSheetValues(rawPatterns);
@@ -892,6 +915,10 @@ async function pullAllTabsFromGoogleSheet(
     const mergedPickup = mergePickupRowsInitial(parsedPickup, serverPickupRecords);
     serverPickupRecords.length = 0;
     serverPickupRecords.push(...mergedPickup);
+
+    const mergedRetur = mergeReturRowsInitial(parsedRetur, serverReturRecords);
+    serverReturRecords.length = 0;
+    serverReturRecords.push(...(mergedRetur as ReturRecord[]));
 
     if (parsedPackers.length > 0) {
       const existingByLower = new Map(
@@ -940,6 +967,10 @@ async function pullAllTabsFromGoogleSheet(
     if (Array.isArray(rawPickup) && rawPickup.length >= 1) {
       serverPickupRecords.length = 0;
       serverPickupRecords.push(...parsedPickup);
+    }
+    if (Array.isArray(rawRetur) && rawRetur.length >= 1) {
+      serverReturRecords.length = 0;
+      serverReturRecords.push(...(parsedRetur as ReturRecord[]));
     }
     if (parsedPackers.length > 0) {
       serverDaftarPacker.length = 0;
@@ -1102,6 +1133,20 @@ function loadPersistedDb(): void {
         });
       }
     }
+    if (Array.isArray(parsed.returs)) {
+      serverReturRecords.length = 0;
+      for (const r of parsed.returs) {
+        if (!r || (!r.nomorOrder && !r.nomorResi)) continue;
+        serverReturRecords.push({
+          ...r,
+          photos: Array.isArray(r.photos) ? r.photos : [],
+          sumber:
+            r.sumber === 'Shopee' || r.sumber === 'TikTok' || r.sumber === 'Lainnya'
+              ? r.sumber
+              : detectOrderSource(r.nomorOrder, r.nomorResi),
+        });
+      }
+    }
     if (Array.isArray(parsed.devices) && parsed.devices.length > 0) {
       serverDaftarPerangkat.length = 0;
       serverDaftarPerangkat.push(...parsed.devices);
@@ -1164,6 +1209,7 @@ function persistDbToDisk(): void {
       updatedAt: now,
       orders: serverDataPackingRows,
       pickups: serverPickupRecords,
+      returs: serverReturRecords,
       devices: serverDaftarPerangkat,
       packers: serverDaftarPacker,
       onboardingCompleted: serverOnboardingCompleted,
@@ -1210,6 +1256,7 @@ function buildRealtimeSnapshotForSession(
     timestampMs: Date.now(),
     orders: visibleOrders,
     pickups: serverPickupRecords,
+    returs: serverReturRecords,
     devices: serverDaftarPerangkat,
     packers: activePackers,
     onboardingCompleted: Boolean(
@@ -2062,10 +2109,13 @@ async function startServer() {
         const text = await response.text();
         const parsed = parseGasResponseJson(text, response.ok, response.status);
         if (parsed.ok && parsed.data && Array.isArray(parsed.data.patterns)) {
+          const cleanPatterns = sanitizePolaNomorRows(
+            parsed.data.patterns as ServerPolaNomorRow[]
+          );
           return res.json({
             status: 'ok',
-            patterns: parsed.data.patterns,
-            total: parsed.data.patterns.length,
+            patterns: cleanPatterns,
+            total: cleanPatterns.length,
           });
         }
       } catch {
@@ -3252,9 +3302,13 @@ async function startServer() {
             persistDbToDisk();
           }
 
+          let cleanPatterns: ServerPolaNomorRow[] = serverPolaNomorRows;
           if (Array.isArray(parsed.data.patterns) && parsed.data.patterns.length > 0) {
+            cleanPatterns = sanitizePolaNomorRows(
+              parsed.data.patterns as ServerPolaNomorRow[]
+            );
             serverPolaNomorRows.length = 0;
-            for (const p of parsed.data.patterns as ServerPolaNomorRow[]) {
+            for (const p of cleanPatterns) {
               serverPolaNomorRows.push(p);
             }
           }
@@ -3271,10 +3325,7 @@ async function startServer() {
             role: auth.session.peran,
             orders: remoteOrders,
             total: remoteOrders.length,
-            patterns:
-              Array.isArray(parsed.data.patterns) && parsed.data.patterns.length > 0
-                ? parsed.data.patterns
-                : serverPolaNomorRows,
+            patterns: cleanPatterns,
             devices:
               Array.isArray(parsed.data.devices) && parsed.data.devices.length > 0
                 ? parsed.data.devices
@@ -3357,22 +3408,27 @@ async function startServer() {
     let syncedToGas = false;
     if (effectiveScriptUrl) {
       try {
+        const scanMetaPayload = {
+          nomorOrder: cleanOrder,
+          nomorResi: cleanResi,
+          scannedCode: cleanColumnNumber(scannedCode) || cleanOrder || cleanResi,
+          namaPacker: effectivePacker,
+          tanggalPackingStarted: effectiveTanggal,
+          jamPackingStarted: effectiveJam,
+          perangkat: effectivePerangkat,
+          isManualInput: Boolean(isManualInput),
+          awaitingTypeSelection: false,
+          driveFileUrl: '',
+        };
         const gasResp = await fetch(effectiveScriptUrl, {
           method: 'POST',
           headers: { 'Content-Type': 'text/plain;charset=utf-8' },
           body: JSON.stringify({
             action: 'recordScanStarted',
             token: auth.session.token,
-            scanMetadata: {
-              nomorOrder: cleanOrder,
-              nomorResi: cleanResi,
-              scannedCode: cleanColumnNumber(scannedCode) || cleanOrder || cleanResi,
-              namaPacker: effectivePacker,
-              tanggalPackingStarted: effectiveTanggal,
-              jamPackingStarted: effectiveJam,
-              perangkat: effectivePerangkat,
-              isManualInput: Boolean(isManualInput),
-            },
+            scanMetadata: scanMetaPayload,
+            metadata: scanMetaPayload,
+            videoBase64: '',
           }),
         });
         const gasText = await gasResp.text();
@@ -3562,22 +3618,29 @@ async function startServer() {
     const effectiveScriptUrl = getServerGasScriptUrl(scriptUrl);
     if (effectiveScriptUrl) {
       try {
+        const classifyPayload = {
+          nomorOrder: cleanOrder,
+          nomorResi: cleanResi,
+          scannedCode: cleanScan || cleanOrder || cleanResi,
+          namaPacker: cleanPacker,
+          tanggalPacking: cleanTanggal,
+          tanggalPackingStarted: cleanTanggal,
+          jamPacking: cleanJam,
+          jamPackingStarted: cleanJam,
+          linkVideo: cleanLink,
+          driveFileUrl: cleanLink,
+          perangkat: cleanPerangkat,
+          swapColumns: Boolean(swapColumns),
+          awaitingTypeSelection: false,
+        };
         await fetch(effectiveScriptUrl, {
           method: 'POST',
           headers: { 'Content-Type': 'text/plain;charset=utf-8' },
           body: JSON.stringify({
             action: 'classifyDataPacking',
-            classifyData: {
-              nomorOrder: cleanOrder,
-              nomorResi: cleanResi,
-              scannedCode: cleanScan,
-              namaPacker: cleanPacker,
-              tanggalPacking: cleanTanggal,
-              jamPacking: cleanJam,
-              linkVideo: cleanLink,
-              perangkat: cleanPerangkat,
-              swapColumns: Boolean(swapColumns),
-            },
+            classifyData: classifyPayload,
+            metadata: classifyPayload,
+            videoBase64: '',
           }),
         });
       } catch {
@@ -4053,6 +4116,361 @@ async function startServer() {
     return res.status(404).json({ status: 'error', message: 'Video pickup tidak ditemukan.' });
   });
   // [AKHIR BAGIAN YANG DIGANTI DI server.ts: Endpoint POST /api/pickups/scan & /api/pickups/instant]
+
+  // =========================================================================
+  // ENDPOINT PROSES RETUR (FOTO + VIDEO DALAM 1 NOMOR ORDER / RESI)
+  // =========================================================================
+  app.get('/api/returs', (req, res) => {
+    const auth = verifyRequestToken(req, false);
+    if (!auth.valid) {
+      return res.status(auth.status).json(auth.body);
+    }
+    return res.json({
+      status: 'ok',
+      returs: serverReturRecords,
+      total: serverReturRecords.length,
+    });
+  });
+
+  app.post('/api/returs', async (req, res) => {
+    const auth = verifyRequestToken(req, false);
+    if (!auth.valid) {
+      return res.status(auth.status).json(auth.body);
+    }
+
+    const {
+      id: requestedId,
+      nomorOrder,
+      nomorResi,
+      scannedCode,
+      kondisi,
+      catatan,
+      perangkat,
+      photos,
+      videoBase64,
+      videoFileName,
+      videoDurationSeconds,
+      mimeType,
+      uploadId,
+      totalChunks,
+    } = req.body || {};
+
+    const cleanOrder = String(nomorOrder || '').trim();
+    const cleanResi = String(nomorResi || '').trim();
+    const cleanScan = String(scannedCode || cleanOrder || cleanResi).trim();
+    if (!cleanOrder && !cleanResi && !cleanScan) {
+      return res.status(400).json({
+        status: 'error',
+        message: 'Nomor Order atau Nomor Resi retur wajib diisi.',
+      });
+    }
+
+    const incomingPhotos = Array.isArray(photos) ? photos.slice(0, 10) : [];
+    const hasChunkedUpload =
+      typeof uploadId === 'string' &&
+      uploadId.trim().length > 0 &&
+      Number.isInteger(Number(totalChunks)) &&
+      Number(totalChunks) > 0;
+    const hasInlineVideo =
+      typeof videoBase64 === 'string' && videoBase64.trim().length > 0;
+
+    if (incomingPhotos.length === 0 && !hasChunkedUpload && !hasInlineVideo) {
+      return res.status(400).json({
+        status: 'error',
+        message: 'Sertakan minimal 1 foto atau 1 video bukti retur.',
+      });
+    }
+
+    const recordId =
+      typeof requestedId === 'string' &&
+      /^[a-zA-Z0-9_-]{6,80}$/.test(requestedId.trim())
+        ? requestedId.trim()
+        : `ret_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+
+    let chunkDir = '';
+    const now = new Date();
+    const wib = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Asia/Jakarta',
+      day: '2-digit',
+      month: '2-digit',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).formatToParts(now);
+    const getPart = (t: string) => wib.find((p) => p.type === t)?.value || '00';
+    const tanggalRetur = `${getPart('day')}/${getPart('month')}/${getPart('year')}`;
+    const jamRetur = `${getPart('hour')}:${getPart('minute')}`;
+
+    try {
+      fs.mkdirSync(RETUR_MEDIA_TMP_ROOT, { recursive: true });
+
+      // 1. Simpan semua foto retur ke disk sementara & siapkan payload untuk Drive
+      const savedPhotos: ReturPhotoItem[] = [];
+      const gasPhotosPayload: Array<{
+        fileName: string;
+        mimeType: string;
+        base64: string;
+        url?: string;
+      }> = [];
+
+      for (let i = 0; i < incomingPhotos.length; i++) {
+        const rawPhoto = incomingPhotos[i] || {};
+        const photoId =
+          typeof rawPhoto.id === 'string' &&
+          /^[a-zA-Z0-9_-]{4,64}$/.test(rawPhoto.id)
+            ? rawPhoto.id
+            : `rph_${Date.now()}_${i + 1}_${Math.random().toString(36).slice(2, 5)}`;
+
+        const parsedImg = parseAndValidateImageDataUrl(rawPhoto.dataUrl);
+        if (parsedImg.valid && parsedImg.base64Data) {
+          const imgExt =
+            parsedImg.mimeType === 'image/png'
+              ? 'png'
+              : parsedImg.mimeType === 'image/webp'
+              ? 'webp'
+              : 'jpg';
+          const safeDiskFile = `${photoId}.${imgExt}`;
+          const imgBuf = Buffer.from(parsedImg.base64Data, 'base64');
+          await fs.promises.writeFile(
+            path.join(RETUR_MEDIA_TMP_ROOT, safeDiskFile),
+            imgBuf
+          );
+          const displayFileName =
+            typeof rawPhoto.fileName === 'string' && rawPhoto.fileName.trim()
+              ? rawPhoto.fileName.trim()
+              : buildReturPhotoFileName(now, cleanOrder || cleanResi || cleanScan, i + 1);
+          savedPhotos.push({
+            id: photoId,
+            fileName: displayFileName,
+            url: `/api/returs/media/${safeDiskFile}`,
+            capturedAt: `${tanggalRetur} ${jamRetur}`,
+          });
+          gasPhotosPayload.push({
+            fileName: displayFileName,
+            mimeType: parsedImg.mimeType || 'image/jpeg',
+            base64: parsedImg.base64Data,
+          });
+        } else if (typeof rawPhoto.url === 'string' && rawPhoto.url.trim()) {
+          savedPhotos.push({
+            id: photoId,
+            fileName:
+              typeof rawPhoto.fileName === 'string' && rawPhoto.fileName.trim()
+                ? rawPhoto.fileName.trim()
+                : `Retur_Foto_${i + 1}.jpg`,
+            url: rawPhoto.url.trim(),
+            capturedAt:
+              typeof rawPhoto.capturedAt === 'string' && rawPhoto.capturedAt.trim()
+                ? rawPhoto.capturedAt.trim()
+                : `${tanggalRetur} ${jamRetur}`,
+          });
+        }
+      }
+
+      // 2. Simpan video retur (jika ada)
+      let savedVideoPath = '';
+      let resolvedVideoUrl = '';
+      const cleanMime = sanitizeVideoMimeType(mimeType, videoFileName);
+      const videoExt = cleanMime.includes('webm') ? 'webm' : 'mp4';
+      const resolvedVideoFileName =
+        typeof videoFileName === 'string' && videoFileName.trim()
+          ? videoFileName.trim()
+          : buildReturVideoFileName(now, cleanOrder || cleanResi || cleanScan, cleanMime);
+
+      if (hasChunkedUpload) {
+        chunkDir = getSafeChunkDir(uploadId);
+        const total = Number(totalChunks);
+        const buffers: Buffer[] = [];
+        for (let i = 0; i < total; i++) {
+          const p = path.join(chunkDir, `chunk_${i}.bin`);
+          if (!fs.existsSync(p)) {
+            return res.status(400).json({
+              status: 'error',
+              message: `Bagian video retur ke-${i + 1} dari ${total} belum diterima server.`,
+            });
+          }
+          buffers.push(await fs.promises.readFile(p));
+        }
+        const merged = Buffer.concat(buffers);
+        if (merged.length > 0) {
+          const diskVideoName = `${recordId}_vid.${videoExt}`;
+          savedVideoPath = path.join(RETUR_MEDIA_TMP_ROOT, diskVideoName);
+          await fs.promises.writeFile(savedVideoPath, merged);
+          resolvedVideoUrl = `/api/returs/media/${diskVideoName}`;
+        }
+      } else if (hasInlineVideo) {
+        const vidBuf = Buffer.from(String(videoBase64), 'base64');
+        if (vidBuf.length > 0) {
+          const diskVideoName = `${recordId}_vid.${videoExt}`;
+          savedVideoPath = path.join(RETUR_MEDIA_TMP_ROOT, diskVideoName);
+          await fs.promises.writeFile(savedVideoPath, vidBuf);
+          resolvedVideoUrl = `/api/returs/media/${diskVideoName}`;
+        }
+      }
+
+      // 3. Sinkronkan ke Google Drive + Sheet via GAS jika URL GAS dikonfigurasi
+      const effectiveScriptUrl = getServerGasScriptUrl(req.body?.scriptUrl);
+      if (effectiveScriptUrl) {
+        try {
+          let returVideoBase64 = '';
+          if (savedVideoPath && fs.existsSync(savedVideoPath)) {
+            const stat = fs.statSync(savedVideoPath);
+            if (stat.size <= 30 * 1024 * 1024) {
+              returVideoBase64 = (await fs.promises.readFile(savedVideoPath)).toString('base64');
+            }
+          }
+          const gasResp = await fetch(effectiveScriptUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+            body: JSON.stringify({
+              action: 'recordRetur',
+              token: auth.session.token,
+              returData: {
+                id: recordId,
+                nomorOrder: cleanOrder,
+                nomorResi: cleanResi,
+                kondisi: String(kondisi || '').trim(),
+                catatan: String(catatan || '').trim(),
+                namaPetugas: auth.session.nama,
+                tanggalRetur,
+                jamRetur,
+                perangkat: String(perangkat || '').trim() || '-',
+                photos: gasPhotosPayload,
+                videoBase64: returVideoBase64,
+                videoFileName: resolvedVideoFileName,
+                mimeType: cleanMime,
+              },
+            }),
+          });
+          const gasText = await gasResp.text();
+          const parsedGas = parseGasResponseJson(gasText, gasResp.ok, gasResp.status);
+          if (parsedGas.ok && parsedGas.data) {
+            if (
+              typeof parsedGas.data.videoUrl === 'string' &&
+              parsedGas.data.videoUrl.trim().startsWith('http')
+            ) {
+              resolvedVideoUrl = parsedGas.data.videoUrl.trim();
+            }
+            if (Array.isArray(parsedGas.data.photoUrls)) {
+              const driveUrls = parsedGas.data.photoUrls.filter(
+                (u): u is string => typeof u === 'string' && u.trim().startsWith('http')
+              );
+              for (let idx = 0; idx < savedPhotos.length && idx < driveUrls.length; idx++) {
+                // Keep server media URL for instant inline preview if Drive link is not direct image,
+                // or keep Drive link if needed; server URL already works cleanly inline.
+                if (!savedPhotos[idx].url) {
+                  savedPhotos[idx].url = driveUrls[idx];
+                }
+              }
+            }
+          }
+        } catch {
+          // Tetap simpan lokal & Google Sheet langsung meski GAS sedang tidak tersedia
+        }
+      }
+
+      return await withServerScriptLock(async () => {
+        const incomingRecord: ReturRecord = {
+          id: recordId,
+          nomorOrder: cleanOrder,
+          nomorResi: cleanResi,
+          scannedCode: cleanScan,
+          sumber: detectOrderSource(cleanOrder, cleanResi),
+          kondisi: (String(kondisi || '').trim() as ReturCondition) || '',
+          catatan: String(catatan || '').trim(),
+          photos: savedPhotos,
+          videoUrl: resolvedVideoUrl,
+          videoFileName: resolvedVideoUrl ? resolvedVideoFileName : '',
+          videoDurationSeconds: resolvedVideoUrl
+            ? Math.max(1, Number(videoDurationSeconds) || 1)
+            : 0,
+          namaPetugas: auth.session.nama,
+          perangkat: String(perangkat || '').trim() || '-',
+          tanggalRetur,
+          jamRetur,
+          timestampMs: Date.now(),
+          uploadStatus: 'synced',
+        };
+
+        const mergedList = upsertReturRecord(serverReturRecords, incomingRecord);
+        serverReturRecords.length = 0;
+        serverReturRecords.push(...mergedList);
+
+        const savedItem =
+          serverReturRecords.find(
+            (r) =>
+              r.id === recordId ||
+              (cleanOrder && r.nomorOrder.toLowerCase() === cleanOrder.toLowerCase()) ||
+              (cleanResi && r.nomorResi.toLowerCase() === cleanResi.toLowerCase())
+          ) || incomingRecord;
+
+        broadcastRealtimeSync('retur_updated');
+
+        return res.json({
+          status: 'ok',
+          returRecord: savedItem,
+          returs: serverReturRecords,
+          message: 'Bukti foto & video retur berhasil disimpan.',
+        });
+      });
+    } catch (error) {
+      const message =
+        error instanceof Error ? error.message : 'Gagal menyimpan bukti retur.';
+      return res.status(400).json({ status: 'error', message });
+    } finally {
+      if (chunkDir) cleanupChunkDir(chunkDir);
+    }
+  });
+
+  app.delete('/api/returs/:id/photo/:photoId', async (req, res) => {
+    const auth = verifyRequestToken(req, false);
+    if (!auth.valid) {
+      return res.status(auth.status).json(auth.body);
+    }
+    const targetId = String(req.params.id || '').trim();
+    const targetPhotoId = String(req.params.photoId || '').trim();
+    return await withServerScriptLock(async () => {
+      const idx = serverReturRecords.findIndex((r) => r.id === targetId);
+      if (idx === -1) {
+        return res.status(404).json({ status: 'error', message: 'Data retur tidak ditemukan.' });
+      }
+      const rec = serverReturRecords[idx];
+      const nextPhotos = (rec.photos || []).filter((p) => p.id !== targetPhotoId);
+      serverReturRecords[idx] = {
+        ...rec,
+        photos: nextPhotos,
+        timestampMs: Date.now(),
+      };
+      broadcastRealtimeSync('retur_updated');
+      return res.json({
+        status: 'ok',
+        returRecord: serverReturRecords[idx],
+        returs: serverReturRecords,
+      });
+    });
+  });
+
+  app.get('/api/returs/media/:filename', (req, res) => {
+    const rawFile = String(req.params.filename || '').trim();
+    if (!/^[a-zA-Z0-9_-]+\.(jpg|jpeg|png|webp|mp4|webm)$/.test(rawFile)) {
+      return res.status(400).json({ status: 'error', message: 'Nama file media retur tidak valid.' });
+    }
+    const fullPath = path.join(RETUR_MEDIA_TMP_ROOT, rawFile);
+    if (!fs.existsSync(fullPath)) {
+      return res.status(404).json({ status: 'error', message: 'Media retur tidak ditemukan.' });
+    }
+    const ext = rawFile.split('.').pop()?.toLowerCase();
+    const contentTypeMap: Record<string, string> = {
+      jpg: 'image/jpeg',
+      jpeg: 'image/jpeg',
+      png: 'image/png',
+      webp: 'image/webp',
+      mp4: 'video/mp4',
+      webm: 'video/webm',
+    };
+    res.setHeader('Content-Type', contentTypeMap[ext || 'jpg'] || 'application/octet-stream');
+    return res.sendFile(fullPath);
+  });
 
   /**
    * Endpoint Riwayat
@@ -4719,26 +5137,47 @@ async function startServer() {
       }
     }
 
+    const rawMeta = (metadata && typeof metadata === 'object' ? metadata : {}) as Record<string, unknown>;
+    const normalizedMeta: Record<string, unknown> = { ...rawMeta };
+    const metaOrderClean = cleanColumnNumber(normalizedMeta.nomorOrder);
+    const metaResiClean = cleanColumnNumber(normalizedMeta.nomorResi);
+    const metaScanClean = cleanColumnNumber(normalizedMeta.scannedCode);
+    if (!metaOrderClean && !metaResiClean && metaScanClean) {
+      const detectedType = detectNumberTypeByPola(
+        metaScanClean,
+        sanitizePolaNomorRows(serverPolaNomorRows)
+      );
+      if (detectedType === 'nomorOrder') {
+        normalizedMeta.nomorOrder = metaScanClean;
+        normalizedMeta.awaitingTypeSelection = false;
+      } else if (detectedType === 'nomorResi') {
+        normalizedMeta.nomorResi = metaScanClean;
+        normalizedMeta.awaitingTypeSelection = false;
+      } else if (!normalizedMeta.awaitingTypeSelection) {
+        normalizedMeta.nomorResi = metaScanClean;
+      }
+    }
+
     const syncUploadedRowToServerCache = async (finalFileUrl: string) => {
-      if (metadata?.awaitingTypeSelection) return;
+      if (normalizedMeta.awaitingTypeSelection) return;
       await withServerScriptLock(() => {
         upsertServerDataPackingRow({
-          nomorOrder: metadata?.nomorOrder,
-          nomorResi: metadata?.nomorResi,
-          scannedCode: metadata?.scannedCode,
-          namaPacker: metadata?.namaPacker,
-          tanggalPacking: metadata?.tanggalPackingStarted,
-          jamPacking: metadata?.jamPackingStarted || metadata?.jamMulai,
+          nomorOrder: normalizedMeta.nomorOrder,
+          nomorResi: normalizedMeta.nomorResi,
+          scannedCode: normalizedMeta.scannedCode,
+          namaPacker: normalizedMeta.namaPacker,
+          tanggalPacking: normalizedMeta.tanggalPackingStarted,
+          jamPacking: normalizedMeta.jamPackingStarted || normalizedMeta.jamMulai,
           linkVideo: finalFileUrl,
-          perangkat: metadata?.perangkat,
-          isManualInput: Boolean(metadata?.isManualInput),
+          perangkat: normalizedMeta.perangkat,
+          isManualInput: Boolean(normalizedMeta.isManualInput),
         });
         broadcastRealtimeSync('recording_uploaded');
       });
     };
 
     try {
-      const targetMimeType = sanitizeVideoMimeType(mimeType, metadata?.fileName);
+      const targetMimeType = sanitizeVideoMimeType(mimeType, normalizedMeta.fileName);
 
       if (hasChunkedUpload) {
         const chunkMeta: Array<{ path: string; size: number; start: number; end: number }> = [];
@@ -4796,7 +5235,7 @@ async function startServer() {
             headers: { 'Content-Type': 'text/plain;charset=utf-8' },
             body: JSON.stringify({
               action: 'initResumableDriveUpload',
-              metadata,
+              metadata: normalizedMeta,
               mimeType: targetMimeType,
               totalBytes: totalUploadedBytes,
             }),
@@ -4860,10 +5299,10 @@ async function startServer() {
               headers: { 'Content-Type': 'text/plain;charset=utf-8' },
               body: JSON.stringify({
                 action: 'finalizeUploadedDriveFile',
-                metadata,
+                metadata: normalizedMeta,
                 fileId: uploadedFileId,
                 fileUrl: uploadedFileUrl,
-                folderPath: initParsed.folderPath || metadata?.driveFolderPath,
+                folderPath: initParsed.folderPath || normalizedMeta.driveFolderPath,
               }),
             });
             const finalizeText = await finalizeResp.text();
@@ -4880,7 +5319,7 @@ async function startServer() {
                 headers: { 'Content-Type': 'text/plain;charset=utf-8' },
                 body: JSON.stringify({
                   action: 'uploadRecording',
-                  metadata: { ...metadata, driveFileUrl: uploadedFileUrl },
+                  metadata: { ...normalizedMeta, driveFileUrl: uploadedFileUrl },
                   videoBase64: '',
                   mimeType: targetMimeType,
                 }),
@@ -4916,7 +5355,7 @@ async function startServer() {
               folderPath:
                 finalizeParsed.folderPath ||
                 initParsed.folderPath ||
-                metadata?.driveFolderPath,
+                normalizedMeta.driveFolderPath,
               previousVideoUrl: finalizeParsed.previousVideoUrl || '',
             });
           } else {
@@ -4940,7 +5379,7 @@ async function startServer() {
             headers: { 'Content-Type': 'text/plain;charset=utf-8' },
             body: JSON.stringify({
               action: 'uploadRecording',
-              metadata,
+              metadata: normalizedMeta,
               videoBase64: mergedBase64,
               mimeType: targetMimeType,
             }),
@@ -4970,7 +5409,7 @@ async function startServer() {
             uploadedBytes: totalUploadedBytes,
             fileId: fallbackParsed.fileId || '',
             fileUrl: resolvedFallbackUrl,
-            folderPath: fallbackParsed.folderPath || metadata?.driveFolderPath,
+            folderPath: fallbackParsed.folderPath || normalizedMeta.driveFolderPath,
             previousVideoUrl: fallbackParsed.previousVideoUrl || '',
           });
         }
@@ -4988,7 +5427,7 @@ async function startServer() {
         headers: { 'Content-Type': 'text/plain;charset=utf-8' },
         body: JSON.stringify({
           action: 'uploadRecording',
-          metadata,
+          metadata: normalizedMeta,
           videoBase64,
           mimeType: targetMimeType,
         }),
