@@ -94,6 +94,7 @@ import {
   getMatchedLabelItemIndices,
   buildMismatchSignature,
 } from '../utils/packingVerification';
+import { isSessionExpiredHttpError } from '../utils/sessionHttp';
 import type {
   ScanFrameWorkerRequest,
   ScanFrameWorkerResponse,
@@ -107,6 +108,7 @@ interface ScannerRecorderViewProps {
   orderRows: OrderRow[];
   polaRows?: PolaNomorRow[];
   onRefreshOrderRows: () => Promise<OrderRow[]>;
+  onSessionInvalid?: () => void;
   recordings: RecordingRecord[];
   onRecordingStarted?: (
     matchedOrder: MatchedOrder,
@@ -154,6 +156,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
   orderRows,
   polaRows = DEFAULT_POLA_NOMOR_ROWS,
   onRefreshOrderRows,
+  onSessionInvalid,
   recordings,
   onRecordingStarted,
   onProductVerificationSync,
@@ -273,6 +276,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
   const [showMismatchStopConfirm, setShowMismatchStopConfirm] = useState(false);
   const qcCaptureCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const initialScanFrameRef = useRef<string | null>(null);
+  const followUpScanFrameRef = useRef<string | null>(null);
   const lastAlertSignatureRef = useRef<string>('');
   const hasPlayedMatchChimeRef = useRef<boolean>(false);
   const labelRetryTimersRef = useRef<number[]>([]);
@@ -803,7 +807,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
       return null;
     }
     try {
-      const maxDim = 1024;
+      const maxDim = 1600;
       let width = video.videoWidth;
       let height = video.videoHeight;
       if (width > maxDim || height > maxDim) {
@@ -818,7 +822,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
       const ctx = canvas.getContext('2d');
       if (!ctx) return null;
       ctx.drawImage(video, 0, 0, width, height);
-      return canvas.toDataURL('image/jpeg', 0.84);
+      return canvas.toDataURL('image/jpeg', 0.9);
     } catch {
       return null;
     }
@@ -848,7 +852,10 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
   }, []);
 
   const handleReadLabelFromLiveCamera = useCallback(
-    async (silentIfUnreadable = false, preCapturedFrame?: string | null): Promise<boolean> => {
+    async (
+      silentIfUnreadable = false,
+      preCapturedFrame?: string | null
+    ): Promise<boolean> => {
       if (!sessionToken || isReadingLabelLiveRef.current) return false;
       const frame = preCapturedFrame || captureLiveCameraFrame();
       if (!frame) {
@@ -865,40 +872,58 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
+            Authorization: `Bearer ${sessionToken}`,
             'x-packbukti-token': sessionToken,
           },
           body: JSON.stringify({ imageDataUrl: frame }),
         });
-        const data = await res.json();
+        const data = await res.json().catch(() => null);
         if (!res.ok) {
+          if (isSessionExpiredHttpError(res.status, data?.message)) {
+            clearLabelRetryTimers();
+            setQcLiveStatusNote('Sesi berakhir — konfirmasi PIN');
+            onSessionInvalid?.();
+            return false;
+          }
+          if (res.status === 429) {
+            setQcLiveStatusNote('Batas AI penuh — ketuk untuk ulang');
+            return false;
+          }
+          if (
+            res.status === 503 ||
+            /GEMINI_API_KEY|API key/i.test(String(data?.message || ''))
+          ) {
+            clearLabelRetryTimers();
+            setQcLiveStatusNote('Kunci AI server belum aktif');
+            return false;
+          }
           if (!silentIfUnreadable) {
             setQcLiveStatusNote(
               data?.message || 'Gagal membaca label pengiriman.'
             );
           } else {
-            setQcLiveStatusNote(null);
+            setQcLiveStatusNote('Arahkan label ke kamera / ketuk');
           }
           return false;
         }
-        if (Array.isArray(data.items) && data.items.length > 0) {
+        if (Array.isArray(data?.items) && data.items.length > 0) {
           setQcLabelItems(data.items as PackingItemSpec[]);
           setQcLiveStatusNote('Memantau kesesuaian barang...');
           return true;
         }
         if (!silentIfUnreadable) {
           setQcLiveStatusNote(
-            data.guidance ||
-              'Rincian produk di label belum terbaca.'
+            data?.guidance || 'Rincian produk di label belum terbaca.'
           );
         } else {
-          setQcLiveStatusNote(null);
+          setQcLiveStatusNote('Arahkan label ke kamera / ketuk');
         }
         return false;
       } catch {
         if (!silentIfUnreadable) {
           setQcLiveStatusNote('Gagal membaca label. Periksa koneksi internet.');
         } else {
-          setQcLiveStatusNote(null);
+          setQcLiveStatusNote('Arahkan label ke kamera / ketuk');
         }
         return false;
       } finally {
@@ -906,7 +931,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
         setIsReadingLabelLive(false);
       }
     },
-    [sessionToken, captureLiveCameraFrame]
+    [sessionToken, captureLiveCameraFrame, clearLabelRetryTimers, onSessionInvalid]
   );
 
   const handleCheckItemsFromLiveCamera = useCallback(
@@ -934,6 +959,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
+            Authorization: `Bearer ${sessionToken}`,
             'x-packbukti-token': sessionToken,
           },
           body: JSON.stringify({
@@ -944,8 +970,12 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
             autoCheck: isAuto,
           }),
         });
-        const data = await res.json();
+        const data = await res.json().catch(() => null);
         if (!res.ok) {
+          if (isSessionExpiredHttpError(res.status, data?.message)) {
+            onSessionInvalid?.();
+            return;
+          }
           if (!isAuto) {
             setQcLiveStatusNote(
               data?.message || 'Gagal memeriksa kesesuaian barang.'
@@ -954,7 +984,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
           }
           return;
         }
-        if (data.verification) {
+        if (data?.verification) {
           const result = data.verification as PackingVerificationResult;
           if (result.labelItems.length > 0 && knownItems.length === 0) {
             setQcLabelItems(result.labelItems);
@@ -991,7 +1021,13 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
         setIsCheckingItemsLive(false);
       }
     },
-    [sessionToken, captureLiveCameraFrame, isSoundActive, triggerQcFeedback]
+    [
+      sessionToken,
+      captureLiveCameraFrame,
+      isSoundActive,
+      triggerQcFeedback,
+      onSessionInvalid,
+    ]
   );
 
   // Pemantauan otomatis barang fisik vs produk di label selama rekaman berlangsung
@@ -1138,7 +1174,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
         setQcLiveStatusNote('Memantau kesesuaian barang...');
       }
 
-      // 2. Cari order via backend (cache server / API POS Pancake) & fallback ke OCR label pengiriman
+      // 2. Cari order via backend (cache server / API POS Pancake) SECARA PARALEL dengan OCR label kamera
       const capturedAtScan = initialScanFrameRef.current;
       initialScanFrameRef.current = null;
       if (sessionToken) {
@@ -1149,15 +1185,22 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
           const scheduleRetries = () => {
             const t1 = window.setTimeout(() => {
               if (isRecordingRef.current && qcLabelItemsRef.current.length === 0) {
-                void handleReadLabelFromLiveCamera(true);
+                const followUp = followUpScanFrameRef.current;
+                followUpScanFrameRef.current = null;
+                void handleReadLabelFromLiveCamera(true, followUp || undefined);
               }
-            }, 2200);
+            }, 900);
             const t2 = window.setTimeout(() => {
               if (isRecordingRef.current && qcLabelItemsRef.current.length === 0) {
                 void handleReadLabelFromLiveCamera(true);
               }
-            }, 4800);
-            labelRetryTimersRef.current = [t1, t2];
+            }, 2600);
+            const t3 = window.setTimeout(() => {
+              if (isRecordingRef.current && qcLabelItemsRef.current.length === 0) {
+                void handleReadLabelFromLiveCamera(true);
+              }
+            }, 5200);
+            labelRetryTimersRef.current = [t1, t2, t3];
           };
 
           if (capturedAtScan) {
@@ -1178,7 +1221,12 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
                 isRecordingRef.current &&
                 qcLabelItemsRef.current.length === 0
               ) {
-                void handleReadLabelFromLiveCamera(true).then((ok) => {
+                const followUp = followUpScanFrameRef.current;
+                followUpScanFrameRef.current = null;
+                void handleReadLabelFromLiveCamera(
+                  true,
+                  followUp || undefined
+                ).then((ok) => {
                   if (
                     !ok &&
                     isRecordingRef.current &&
@@ -1188,17 +1236,21 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
                   }
                 });
               }
-            }, 450);
+            }, 250);
             labelRetryTimersRef.current = [t0];
           }
         };
 
         if (parsedFromSheet.length === 0) {
+          // Jalankan pembacaan label dari frame scan SEGERA tanpa menunggu respons API Pancake
+          startCameraLabelFallback();
+
           fetch('/api/pancake/lookup-order', {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
               Authorization: `Bearer ${sessionToken}`,
+              'x-packbukti-token': sessionToken,
             },
             body: JSON.stringify({
               scannedCode: matched.scannedCode,
@@ -1206,7 +1258,16 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
               nomorResi: matched.nomorResi,
             }),
           })
-            .then((r) => (r.ok ? r.json() : null))
+            .then(async (r) => {
+              const json = await r.json().catch(() => null);
+              if (!r.ok && isSessionExpiredHttpError(r.status, json?.message)) {
+                clearLabelRetryTimers();
+                setQcLiveStatusNote('Sesi berakhir — konfirmasi PIN');
+                onSessionInvalid?.();
+                return null;
+              }
+              return r.ok ? json : null;
+            })
             .then((data) => {
               if (!isRecordingRef.current) return;
               if (
@@ -1239,12 +1300,10 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
                   activeOrderRef.current = enriched;
                   setActiveOrder(enriched);
                 }
-              } else {
-                startCameraLabelFallback();
               }
             })
             .catch(() => {
-              startCameraLabelFallback();
+              // OCR label kamera sudah berjalan secara paralel
             });
         }
       }
@@ -1331,6 +1390,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
       sessionToken,
       orderRows,
       handleReadLabelFromLiveCamera,
+      onSessionInvalid,
     ]
   );
 
@@ -1464,8 +1524,12 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
 
       if (!isRecordingRef.current) {
         lastScanRef.current = { code, timestamp: nowMs };
-        // Tangkap frame label pengiriman tepat saat barcode terbaca agar pembacaan produk akurat
+        // Tangkap frame label pengiriman tepat saat barcode terbaca + frame cadangan 280ms setelah kamera fokus
         initialScanFrameRef.current = captureLiveCameraFrame();
+        followUpScanFrameRef.current = null;
+        window.setTimeout(() => {
+          followUpScanFrameRef.current = captureLiveCameraFrame();
+        }, 280);
         await processStartScanWithSafety(code);
       } else {
         const currentActive = activeOrderRef.current;
@@ -2005,6 +2069,8 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
           pendingCountdownOrderRef.current = null;
           setCameraBoxMode('scan');
           if (orderToStart) {
+            initialScanFrameRef.current = captureLiveCameraFrame();
+            followUpScanFrameRef.current = null;
             void beginRecordingForOrder(orderToStart);
           }
         } else {

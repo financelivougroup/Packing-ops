@@ -64,7 +64,11 @@ import {
 import { getConfiguredScriptUrl } from '../config';
 import { GoogleSheetSyncPanel } from './GoogleSheetSyncPanel';
 import { PancakePosPanel } from './PancakePosPanel';
-import type { GoogleSheetConnectionInfo } from '../utils/googleSheetsSync';
+import {
+  EXPECTED_GAS_SCHEMA_VERSION,
+  type GasSchemaStatus,
+  type GoogleSheetConnectionInfo,
+} from '../utils/googleSheetsSync';
 import type { PancakeConnectionPublicStatus } from '../utils/pancakePos';
 
 // [AWAL BAGIAN YANG DIGANTI DI SetupGuideAndGASView.tsx: Props Foto Profil & Tombol Kembali "‹"]
@@ -87,6 +91,8 @@ interface SetupGuideAndGASViewProps {
   rolesRealtimeTick?: number;
   googleSheetInfo?: GoogleSheetConnectionInfo | null;
   onGoogleSheetInfoChange?: (info: GoogleSheetConnectionInfo) => void;
+  gasSchemaStatus?: GasSchemaStatus | null;
+  onGasSchemaStatusChange?: (status: GasSchemaStatus) => void;
 }
 // [AKHIR BAGIAN YANG DIGANTI DI SetupGuideAndGASView.tsx: Props Foto Profil & Tombol Kembali "‹"]
 
@@ -214,6 +220,8 @@ export const SetupGuideAndGASView: React.FC<SetupGuideAndGASViewProps> = ({
   rolesRealtimeTick = 0,
   googleSheetInfo = null,
   onGoogleSheetInfoChange,
+  gasSchemaStatus = null,
+  onGasSchemaStatusChange,
 }) => {
   const configuredUrl = getConfiguredScriptUrl();
   const [localSheetInfo, setLocalSheetInfo] =
@@ -280,11 +288,26 @@ export const SetupGuideAndGASView: React.FC<SetupGuideAndGASViewProps> = ({
   const [connectionState, setConnectionState] = useState<{
     loading: boolean;
     connected: boolean;
+    outdated?: boolean;
     message?: string;
   }>({
     loading: false,
     connected: Boolean(configuredUrl && configuredUrl.trim()),
+    outdated: Boolean(gasSchemaStatus?.outdated),
+    message: gasSchemaStatus?.outdated ? gasSchemaStatus.summaryMessage : undefined,
   });
+
+  useEffect(() => {
+    if (gasSchemaStatus) {
+      setConnectionState((prev) => ({
+        ...prev,
+        outdated: gasSchemaStatus.outdated,
+        message: gasSchemaStatus.outdated
+          ? gasSchemaStatus.summaryMessage
+          : prev.message,
+      }));
+    }
+  }, [gasSchemaStatus]);
 
   // (Pembaruan manual Data Packing kini dipusatkan di tombol Segarkan pada halaman Data)
 
@@ -779,13 +802,19 @@ export const SetupGuideAndGASView: React.FC<SetupGuideAndGASViewProps> = ({
         body: JSON.stringify({
           scriptUrl: configuredUrl,
           token: sessionToken,
+          driveRootFolderName: settings.driveRootFolderName,
         }),
       });
       const data = await res.json();
       const ok = Boolean(res.ok && data && data.status === 'ok');
+      const incomingSchema = data?.gasSchemaStatus as GasSchemaStatus | undefined;
+      if (incomingSchema && onGasSchemaStatusChange) {
+        onGasSchemaStatusChange(incomingSchema);
+      }
       setConnectionState({
         loading: false,
         connected: ok,
+        outdated: Boolean(incomingSchema?.outdated),
         message:
           typeof data?.message === 'string' && data.message.trim()
             ? data.message.trim()
@@ -1795,6 +1824,47 @@ export const SetupGuideAndGASView: React.FC<SetupGuideAndGASViewProps> = ({
         {/* 4. SUB-HALAMAN: KODE APPS SCRIPT */}
         {subPage === 'gas_code' && (
           <div className="space-y-3">
+            <div
+              data-testid="gas-deploy-notice-card"
+              className={`rounded-2xl border p-4 space-y-2 ${
+                gasSchemaStatus?.outdated || connectionState.outdated
+                  ? 'bg-amber-950/40 border-amber-500/60'
+                  : 'bg-slate-900 border-slate-800'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <h3 className="text-xs font-bold uppercase tracking-wider text-amber-300">
+                  {gasSchemaStatus?.outdated || connectionState.outdated
+                    ? 'Wajib Perbarui Kode di Google Sheet Anda'
+                    : `Template Skema Terbaru (${EXPECTED_GAS_SCHEMA_VERSION})`}
+                </h3>
+                <span className="text-[11px] font-mono text-slate-300 bg-slate-950 border border-slate-800 px-2 py-0.5 rounded-md">
+                  8 Tab • Data Packing 9 Kolom
+                </span>
+              </div>
+              <ol className="list-decimal list-inside text-xs text-slate-200 space-y-1 leading-relaxed">
+                <li>
+                  Tekan <strong>Salin Kode</strong> di bawah ini (mencakup kolom{' '}
+                  <strong>Product</strong>, <strong>Ceklis Produk</strong>, tab{' '}
+                  <strong>Data Pickup</strong>, dan tab{' '}
+                  <strong>Data Retur</strong>).
+                </li>
+                <li>
+                  Buka Google Sheet Anda &rarr;{' '}
+                  <strong>Extensions &gt; Apps Script</strong>, ganti seluruh kode lama
+                  lalu tekan <strong>Simpan (Ctrl+S)</strong>.
+                </li>
+                <li>
+                  Klik{' '}
+                  <strong>
+                    Deploy &gt; Manage deployments &gt; ikon Edit &gt; Version: New
+                    version &gt; Deploy
+                  </strong>{' '}
+                  agar Google Sheet langsung ter-update.
+                </li>
+              </ol>
+            </div>
+
             <div className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden divide-y divide-slate-800">
               <button
                 type="button"
@@ -1860,6 +1930,8 @@ export const SetupGuideAndGASView: React.FC<SetupGuideAndGASViewProps> = ({
             sheetInfo={effectiveSheetInfo}
             onSheetInfoChange={handleSheetInfoUpdate}
             hasExternalGas={isExternalGasUrl(configuredUrl)}
+            gasSchemaStatus={gasSchemaStatus}
+            onOpenGasCode={() => setSubPage('gas_code')}
             gasConnectionState={connectionState}
             onTestGasConnection={handleTestWebAppConnection}
             onDataSynced={async () => {
@@ -1907,7 +1979,7 @@ export const SetupGuideAndGASView: React.FC<SetupGuideAndGASViewProps> = ({
         )}
         <h1
           data-testid="settings-main-title"
-          className="text-2xl font-black text-white tracking-tight"
+          className="text-2xl font-black text-neutral-900 dark:text-white tracking-tight"
         >
           Pengaturan
         </h1>
@@ -2183,16 +2255,55 @@ export const SetupGuideAndGASView: React.FC<SetupGuideAndGASViewProps> = ({
               ) : (
                 <span
                   className={`w-2.5 h-2.5 rounded-full ${
-                    connectionState.connected ? 'bg-emerald-400' : 'bg-red-500'
+                    connectionState.outdated || gasSchemaStatus?.outdated
+                      ? 'bg-amber-400'
+                      : connectionState.connected
+                        ? 'bg-emerald-400'
+                        : 'bg-red-500'
                   }`}
                 />
               )}
               <span>
-                {connectionState.connected ? 'Terhubung' : 'Tidak terhubung'}
+                {connectionState.outdated || gasSchemaStatus?.outdated
+                  ? 'Perlu Update Skrip'
+                  : connectionState.connected
+                    ? 'Terhubung'
+                    : 'Tidak terhubung'}
               </span>
             </span>
           </button>
         </div>
+
+        {(connectionState.outdated || gasSchemaStatus?.outdated) && (
+          <div
+            data-testid="settings-gas-outdated-banner"
+            className="rounded-2xl bg-amber-950/50 border border-amber-500/50 px-4 py-3 space-y-2"
+          >
+            <div className="flex items-start gap-2.5">
+              <AlertCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                <p className="text-xs font-bold text-amber-200">
+                  Apps Script eksternal masih versi lama
+                </p>
+                <p className="text-[11px] text-amber-100/90 leading-relaxed">
+                  Perbarui Kode Apps Script &amp; pilih{' '}
+                  <strong>Deploy &gt; Edit &gt; New version</strong> di Google Sheet
+                  agar kolom <strong>Product</strong>,{' '}
+                  <strong>Ceklis Produk</strong>, tab <strong>Data Pickup</strong>,
+                  dan <strong>Data Retur</strong> otomatis muncul.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              data-testid="settings-open-gas-code-upgrade-btn"
+              onClick={() => setSubPage('gas_code')}
+              className="w-full min-h-[40px] px-3 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold transition-colors cursor-pointer"
+            >
+              Perbarui Kode Apps Script ›
+            </button>
+          </div>
+        )}
       </div>
 
       {/* 4B. Grup INTEGRASI POS */}

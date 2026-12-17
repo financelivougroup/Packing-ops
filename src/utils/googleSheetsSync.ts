@@ -181,6 +181,109 @@ export interface GoogleSheetConnectionInfo {
   syncedTabs: string[];
 }
 
+export const EXPECTED_GAS_SCHEMA_VERSION = '2026-12-v9';
+
+export interface GasSchemaStatus {
+  checked: boolean;
+  outdated: boolean;
+  remoteVersion: string | null;
+  expectedVersion: string;
+  packingColumns: number | null;
+  missingFeatures: string[];
+  summaryMessage: string;
+  lastCheckedAt: string | null;
+}
+
+export function createInitialGasSchemaStatus(): GasSchemaStatus {
+  return {
+    checked: false,
+    outdated: false,
+    remoteVersion: null,
+    expectedVersion: EXPECTED_GAS_SCHEMA_VERSION,
+    packingColumns: null,
+    missingFeatures: [],
+    summaryMessage: '',
+    lastCheckedAt: null,
+  };
+}
+
+export function evaluateGasSchemaCompatibility(
+  payload: unknown,
+  checkedAt?: string | null
+): GasSchemaStatus {
+  if (!payload || typeof payload !== 'object') {
+    return createInitialGasSchemaStatus();
+  }
+  const obj = payload as Record<string, unknown>;
+  if (obj.status !== 'ok') {
+    return createInitialGasSchemaStatus();
+  }
+
+  const remoteVersion =
+    typeof obj.schemaVersion === 'string' && obj.schemaVersion.trim()
+      ? obj.schemaVersion.trim()
+      : null;
+  const packingColumns =
+    typeof obj.packingColumns === 'number' && Number.isFinite(obj.packingColumns)
+      ? obj.packingColumns
+      : null;
+  const tabs = Array.isArray(obj.tabs)
+    ? obj.tabs.map((t) => String(t).trim()).filter(Boolean)
+    : null;
+
+  const missingFeatures: string[] = [];
+  if (!remoteVersion) {
+    missingFeatures.push('Kolom Product & Ceklis Produk (Data Packing 9 Kolom)');
+    missingFeatures.push('Tab Data Pickup & Data Retur');
+  } else if (remoteVersion !== EXPECTED_GAS_SCHEMA_VERSION) {
+    missingFeatures.push(
+      `Versi skrip (${remoteVersion}) lebih lama dari ${EXPECTED_GAS_SCHEMA_VERSION}`
+    );
+  }
+
+  if (packingColumns !== null && packingColumns < 9) {
+    const colMsg = `Kolom Data Packing baru ${packingColumns} kolom (perlu 9 kolom)`;
+    if (!missingFeatures.includes(colMsg)) {
+      missingFeatures.push(colMsg);
+    }
+  }
+
+  if (tabs) {
+    if (!tabs.includes(SHEET_TABS.DATA_PICKUP)) {
+      missingFeatures.push('Tab Data Pickup');
+    }
+    if (!tabs.includes(SHEET_TABS.DATA_RETUR)) {
+      missingFeatures.push('Tab Data Retur');
+    }
+  }
+
+  const outdated =
+    remoteVersion !== EXPECTED_GAS_SCHEMA_VERSION ||
+    (packingColumns !== null && packingColumns < 9) ||
+    Boolean(
+      tabs &&
+        (!tabs.includes(SHEET_TABS.DATA_PICKUP) ||
+          !tabs.includes(SHEET_TABS.DATA_RETUR))
+    );
+
+  const summaryMessage = outdated
+    ? `Google Apps Script yang aktif masih versi lama${
+        remoteVersion ? ` (${remoteVersion})` : ''
+      }. Salin ulang Kode Apps Script terbaru (${EXPECTED_GAS_SCHEMA_VERSION}) dan lakukan Deploy > Manage deployments > Edit > New version agar kolom Product, Ceklis Produk, tab Data Pickup, dan tab Data Retur otomatis terbuat.`
+    : `Google Apps Script sudah versi terbaru (${EXPECTED_GAS_SCHEMA_VERSION}) dengan Data Packing 9 Kolom, Data Pickup, dan Data Retur.`;
+
+  return {
+    checked: true,
+    outdated,
+    remoteVersion,
+    expectedVersion: EXPECTED_GAS_SCHEMA_VERSION,
+    packingColumns,
+    missingFeatures,
+    summaryMessage,
+    lastCheckedAt: checkedAt ?? null,
+  };
+}
+
 const SPREADSHEET_ID_REGEX = /^[a-zA-Z0-9-_]{20,80}$/;
 
 /**
@@ -569,6 +672,27 @@ export function mergePackingRowsInitial(
     const existing =
       (oKey && byKey.get(oKey)) || (rKey && byKey.get(rKey)) || null;
     if (existing) {
+      if (!existing.nomorOrder && r.nomorOrder) {
+        existing.nomorOrder = r.nomorOrder;
+      }
+      if (!existing.nomorResi && r.nomorResi) {
+        existing.nomorResi = r.nomorResi;
+      }
+      if (!existing.namaPacker && r.namaPacker) {
+        existing.namaPacker = r.namaPacker;
+      }
+      if (!existing.tanggalPacking && r.tanggalPacking) {
+        existing.tanggalPacking = r.tanggalPacking;
+      }
+      if (!existing.jamPacking && r.jamPacking) {
+        existing.jamPacking = r.jamPacking;
+      }
+      if (!existing.linkVideo && r.linkVideo) {
+        existing.linkVideo = r.linkVideo;
+      }
+      if (!existing.perangkat && r.perangkat) {
+        existing.perangkat = r.perangkat;
+      }
       if (!existing.product && r.product) {
         existing.product = r.product;
       }

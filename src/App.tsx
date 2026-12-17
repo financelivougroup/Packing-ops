@@ -99,9 +99,14 @@ import { PickupView } from './components/PickupView';
 import { ReturView, type ReturSavePayload } from './components/ReturView';
 import { DataOrderView } from './components/DataOrderView';
 import { SetupGuideAndGASView } from './components/SetupGuideAndGASView';
-import type { GoogleSheetConnectionInfo } from './utils/googleSheetsSync';
+import type {
+  GasSchemaStatus,
+  GoogleSheetConnectionInfo,
+} from './utils/googleSheetsSync';
 import { SpotlightTour } from './components/SpotlightTour';
 import { TourTabId } from './utils/tourGeometry';
+import { SessionReauthModal } from './components/SessionReauthModal';
+import { isSessionExpiredHttpError } from './utils/sessionHttp';
 
 type ActiveTab = 'scanner' | 'pickup' | 'retur' | 'orders' | 'setup';
 
@@ -258,6 +263,50 @@ export function App() {
   const configuredScriptUrl = getConfiguredScriptUrl();
   const [googleSheetInfo, setGoogleSheetInfo] =
     useState<GoogleSheetConnectionInfo | null>(null);
+  const [gasSchemaStatus, setGasSchemaStatus] =
+    useState<GasSchemaStatus | null>(null);
+  const [sessionReauthPrompt, setSessionReauthPrompt] = useState<{
+    visible: boolean;
+    reason: string;
+  } | null>(null);
+  const reauthWaitersRef = useRef<Array<(newToken: string | null) => void>>([]);
+  const activeTokenRef = useRef<string>(sessionToken);
+  useEffect(() => {
+    activeTokenRef.current = sessionToken;
+  }, [sessionToken]);
+
+  const resolveAllReauthWaiters = useCallback((tokenOrNull: string | null) => {
+    const waiters = reauthWaitersRef.current.splice(0);
+    for (const resolve of waiters) {
+      try {
+        resolve(tokenOrNull);
+      } catch {
+        // ignore
+      }
+    }
+  }, []);
+
+  const triggerNonBlockingSessionReauth = useCallback((reason?: string) => {
+    setSessionReauthPrompt((prev) => {
+      if (prev?.visible) return prev;
+      return {
+        visible: true,
+        reason:
+          reason ||
+          'Sesi login Anda perlu diperbarui setelah pembaruan server atau masa aktif berakhir. Masukkan PIN 6 digit untuk melanjutkan.',
+      };
+    });
+  }, []);
+
+  const requestInlineReauth = useCallback(
+    (reason?: string): Promise<string | null> => {
+      return new Promise((resolve) => {
+        reauthWaitersRef.current.push(resolve);
+        triggerNonBlockingSessionReauth(reason);
+      });
+    },
+    [triggerNonBlockingSessionReauth]
+  );
 
   // Pastikan Packer tidak pernah berada di tab Pengaturan (khusus Admin)
   useEffect(() => {
@@ -481,9 +530,14 @@ export function App() {
         cache: 'no-store',
         headers: {
           Authorization: `Bearer ${sessionToken}`,
+          'x-packbukti-token': sessionToken,
         },
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => null);
+      if (!res.ok && isSessionExpiredHttpError(res.status, data?.message)) {
+        triggerNonBlockingSessionReauth(data?.message);
+        return orderRowsRef.current;
+      }
       if (res.ok && data && data.status === 'ok') {
         if (Array.isArray(data.patterns) && data.patterns.length > 0) {
           const savedPatterns = savePolaNomorRows(data.patterns);
@@ -511,6 +565,7 @@ export function App() {
     refreshPolaNomorSilently,
     refreshDevicesSilently,
     syncIncomingDevicesList,
+    triggerNonBlockingSessionReauth,
   ]);
 
   const mergeServerPickups = useCallback((serverPickups: PickupRecord[]) => {
@@ -545,9 +600,14 @@ export function App() {
         method: 'GET',
         headers: {
           Authorization: `Bearer ${sessionToken}`,
+          'x-packbukti-token': sessionToken,
         },
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => null);
+      if (!res.ok && isSessionExpiredHttpError(res.status, data?.message)) {
+        triggerNonBlockingSessionReauth(data?.message);
+        return;
+      }
       if (
         res.ok &&
         data &&
@@ -559,18 +619,29 @@ export function App() {
     } catch {
       // Gunakan cache lokal jika offline
     }
-  }, [sessionToken, mergeServerPickups]);
+  }, [sessionToken, mergeServerPickups, triggerNonBlockingSessionReauth]);
 
   const refreshRetursSilently = useCallback(async (): Promise<void> => {
     if (!sessionToken) return;
     try {
-      const res = await fetch('/api/returs', {
+      const targetUrl = getConfiguredScriptUrl();
+      const retursUrl = new URL('/api/returs', window.location.origin);
+      if (targetUrl) {
+        retursUrl.searchParams.set('scriptUrl', targetUrl);
+      }
+      const res = await fetch(retursUrl.toString(), {
         method: 'GET',
+        cache: 'no-store',
         headers: {
           Authorization: `Bearer ${sessionToken}`,
+          'x-packbukti-token': sessionToken,
         },
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => null);
+      if (!res.ok && isSessionExpiredHttpError(res.status, data?.message)) {
+        triggerNonBlockingSessionReauth(data?.message);
+        return;
+      }
       if (res.ok && data && data.status === 'ok' && Array.isArray(data.returs)) {
         const next = data.returs as ReturRecord[];
         setReturRecords(next);
@@ -579,7 +650,7 @@ export function App() {
     } catch {
       // Gunakan cache lokal jika offline
     }
-  }, [sessionToken]);
+  }, [sessionToken, triggerNonBlockingSessionReauth]);
 
   /**
    * Sinkronisasi antrean pickup offline otomatis saat koneksi pulih
@@ -653,6 +724,7 @@ export function App() {
                     item.pickupRecord.nomorOrder,
                     item.pickupRecord.nomorResi || item.scannedCode
                   ),
+                driveRootFolderName: settings.driveRootFolderName,
                 mimeType: item.mimeType || 'video/webm',
                 videoBase64,
                 startedAtIso: new Date(item.queuedAtMs).toISOString(),
@@ -675,6 +747,42 @@ export function App() {
       isFlushingOfflinePickupsRef.current = false;
     }
   }, [sessionToken, refreshPickupsSilently]);
+
+  // Cek validitas sesi ke server saat aplikasi dibuka & setiap kembali fokus agar token kedaluwarsa terdeteksi dini
+  useEffect(() => {
+    if (!activePackerName || !sessionToken) return;
+    const verifySession = async () => {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+      try {
+        const res = await fetch('/api/session/check', {
+          method: 'GET',
+          cache: 'no-store',
+          headers: {
+            Authorization: `Bearer ${sessionToken}`,
+            'x-packbukti-token': sessionToken,
+          },
+        });
+        const data = await res.json().catch(() => null);
+        if (isSessionExpiredHttpError(res.status, data?.message)) {
+          triggerNonBlockingSessionReauth(
+            'Sesi login sebelumnya perlu dikonfirmasi ulang agar semua proses upload dan baca produk berjalan normal.'
+          );
+        }
+      } catch {
+        // Tetap aman jika offline sementara
+      }
+    };
+    void verifySession();
+    const handleVisibilityCheck = () => {
+      if (document.visibilityState === 'visible') {
+        void verifySession();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityCheck);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityCheck);
+    };
+  }, [activePackerName, sessionToken, triggerNonBlockingSessionReauth]);
 
   // Muat otomatis saat login berhasil + fallback polling tiap 5 menit
   useEffect(() => {
@@ -846,6 +954,14 @@ export function App() {
       void refreshRetursSilently();
     } else if (activePackerName && activeTab === 'setup') {
       void refreshDevicesSilently();
+      fetch('/api/config', { cache: 'no-store' })
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data) => {
+          if (data?.gasSchemaStatus) {
+            setGasSchemaStatus(data.gasSchemaStatus as GasSchemaStatus);
+          }
+        })
+        .catch(() => {});
     }
   }, [
     activePackerName,
@@ -855,6 +971,18 @@ export function App() {
     refreshRetursSilently,
     refreshDevicesSilently,
   ]);
+
+  useEffect(() => {
+    if (!activePackerName || !isAdmin) return;
+    fetch('/api/config', { cache: 'no-store' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (data?.gasSchemaStatus) {
+          setGasSchemaStatus(data.gasSchemaStatus as GasSchemaStatus);
+        }
+      })
+      .catch(() => {});
+  }, [activePackerName, isAdmin, orderRows.length]);
 
   // Muat Log Kejadian dari server jika peran adalah Admin
   const syncLogKejadianList = useCallback((incomingLogs: LogKejadianEntry[]) => {
@@ -893,7 +1021,11 @@ export function App() {
    * Verifikasi PIN 6 digit ke sisi server / Apps Script
    */
   const handleVerifyPinLogin = useCallback(
-    async (nama: string, pin: string) => {
+    async (
+      nama: string,
+      pin: string,
+      options?: { preserveActiveTab?: boolean }
+    ) => {
       const targetUrl = getConfiguredScriptUrl();
       if (!targetUrl) {
         return {
@@ -952,10 +1084,13 @@ export function App() {
             fotoProfilDataUrl,
             onboardingCompleted
           );
+          activeTokenRef.current = newSession.token;
           setActiveSession(newSession);
           handleUpdateSettings({ packerName: cleanName });
-          setActiveTab('scanner');
-          setPreviousMainTab('scanner');
+          if (!options?.preserveActiveTab) {
+            setActiveTab('scanner');
+            setPreviousMainTab('scanner');
+          }
           return {
             success: true,
             status: 'ok' as const,
@@ -1219,6 +1354,10 @@ export function App() {
 
         const latestBeforeFetch =
           loadRecordings().find((r) => r.id === rec.id) || rec;
+        const uploadMetadata = {
+          ...latestBeforeFetch,
+          driveRootFolderName: currentSettings.driveRootFolderName,
+        };
         const targetScriptUrl = getConfiguredScriptUrl();
 
         let response: Response;
@@ -1269,7 +1408,7 @@ export function App() {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
               scriptUrl: targetScriptUrl,
-              metadata: latestBeforeFetch,
+              metadata: uploadMetadata,
               uploadId,
               totalChunks,
               mimeType,
@@ -1286,7 +1425,7 @@ export function App() {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
               scriptUrl: targetScriptUrl,
-              metadata: latestBeforeFetch,
+              metadata: uploadMetadata,
               videoBase64: base64Video,
               mimeType,
             }),
@@ -2285,6 +2424,7 @@ export function App() {
                 fileName,
                 dateFolder,
                 orderFolderName,
+                driveRootFolderName: settings.driveRootFolderName,
                 mimeType,
                 uploadId,
                 totalChunks,
@@ -2310,6 +2450,7 @@ export function App() {
                 fileName,
                 dateFolder,
                 orderFolderName,
+                driveRootFolderName: settings.driveRootFolderName,
                 mimeType,
                 videoBase64,
                 startedAtIso: params.startedAtDate.toISOString(),
@@ -2457,32 +2598,54 @@ export function App() {
             })),
           ];
 
-          const res = await fetch('/api/returs', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${sessionToken}`,
-            },
-            body: JSON.stringify({
-              id: recordId,
-              scriptUrl: getConfiguredScriptUrl(),
-              nomorOrder: payload.nomorOrder,
-              nomorResi: payload.nomorResi,
-              scannedCode: payload.scannedCode,
-              kondisi: payload.kondisi,
-              catatan: payload.catatan,
-              perangkat: currentPerangkat,
-              photos: allPhotosPayload,
-              videoBase64: uploadId ? '' : videoBase64,
-              uploadId: uploadId || undefined,
-              totalChunks: uploadId ? totalChunks : undefined,
-              videoFileName: payload.videoFileName,
-              videoDurationSeconds: payload.videoDurationSeconds,
-              mimeType: payload.videoMimeType,
-            }),
+          const returRequestBody = JSON.stringify({
+            id: recordId,
+            scriptUrl: getConfiguredScriptUrl(),
+            nomorOrder: payload.nomorOrder,
+            nomorResi: payload.nomorResi,
+            scannedCode: payload.scannedCode,
+            kondisi: payload.kondisi,
+            catatan: payload.catatan,
+            perangkat: currentPerangkat,
+            driveRootFolderName: settings.driveRootFolderName,
+            photos: allPhotosPayload,
+            videoBase64: uploadId ? '' : videoBase64,
+            uploadId: uploadId || undefined,
+            totalChunks: uploadId ? totalChunks : undefined,
+            videoFileName: payload.videoFileName,
+            videoDurationSeconds: payload.videoDurationSeconds,
+            mimeType: payload.videoMimeType,
           });
 
-          const data = await res.json().catch(() => null);
+          const sendReturPost = async (authToken: string) => {
+            const res = await fetch('/api/returs', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${authToken}`,
+                'x-packbukti-token': authToken,
+              },
+              body: returRequestBody,
+            });
+            const data = await res.json().catch(() => null);
+            return { res, data };
+          };
+
+          let { res, data } = await sendReturPost(sessionToken);
+          if (!res.ok && isSessionExpiredHttpError(res.status, data?.message)) {
+            const refreshedToken = await requestInlineReauth(
+              'Sesi login Anda berakhir sebelum menyimpan. Masukkan PIN 6 digit untuk langsung menyimpan bukti retur ini (foto & video tetap aman).'
+            );
+            if (!refreshedToken) {
+              return {
+                ok: false,
+                error:
+                  'Konfirmasi PIN dibatalkan. Foto dan video retur Anda masih tersimpan di layar ini.',
+              };
+            }
+            ({ res, data } = await sendReturPost(refreshedToken));
+          }
+
           if (res.ok && data?.status === 'ok' && data.returRecord) {
             const savedList = Array.isArray(data.returs)
               ? (data.returs as ReturRecord[])
@@ -2557,6 +2720,7 @@ export function App() {
       settings.deviceName,
       sessionToken,
       returRecords,
+      requestInlineReauth,
     ]
   );
 
@@ -2769,6 +2933,11 @@ export function App() {
               orderRows={orderRows}
               polaRows={polaRows}
               onRefreshOrderRows={refreshOrderRowsSilently}
+              onSessionInvalid={() =>
+                triggerNonBlockingSessionReauth(
+                  'Sesi login Anda perlu dikonfirmasi ulang agar pembacaan produk label berjalan normal.'
+                )
+              }
               recordings={recordings}
               onRecordingStarted={handleRecordingStarted}
               onProductVerificationSync={handleProductVerificationSync}
@@ -2865,6 +3034,8 @@ export function App() {
               rolesRealtimeTick={rolesRealtimeTick}
               googleSheetInfo={googleSheetInfo}
               onGoogleSheetInfoChange={setGoogleSheetInfo}
+              gasSchemaStatus={gasSchemaStatus}
+              onGasSchemaStatusChange={setGasSchemaStatus}
             />
           )}
         </main>
@@ -2929,6 +3100,31 @@ export function App() {
           onComplete={handleCompleteOnboarding}
         />
       )}
+
+      {/* Modal Konfirmasi Ulang PIN Tanpa Menghapus Draf Foto/Video di Layar */}
+      <SessionReauthModal
+        visible={Boolean(sessionReauthPrompt?.visible)}
+        packerName={activePackerName}
+        packerNames={packerNamesList}
+        reasonMessage={sessionReauthPrompt?.reason}
+        allowAccountSwitch={!isRecordingActive}
+        onVerifyPin={(nama, pin) =>
+          handleVerifyPinLogin(nama, pin, { preserveActiveTab: true })
+        }
+        onSuccess={() => {
+          setSessionReauthPrompt(null);
+          resolveAllReauthWaiters(activeTokenRef.current || null);
+        }}
+        onCancel={() => {
+          setSessionReauthPrompt(null);
+          resolveAllReauthWaiters(null);
+        }}
+        onSwitchAccount={() => {
+          setSessionReauthPrompt(null);
+          resolveAllReauthWaiters(null);
+          handleLogoutPacker();
+        }}
+      />
     </div>
   );
 }

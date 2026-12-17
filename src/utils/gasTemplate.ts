@@ -22,9 +22,9 @@ export const GOOGLE_APPS_SCRIPT_CODE = `/**
  * PACKBUKTI - GOOGLE APPS SCRIPT BACKEND (WEB APP)
  * Sistem Rekam Video Bukti Packing E-Commerce Berbasis Scan Barcode
  * ============================================================================
- * [PENANDA PERUBAHAN UTAMA]:
+ * [PENANDA PERUBAHAN UTAMA - v2026-12-v9]:
  * 1. Tab Google Sheet (8 Tab):
- *    - "Data Packing" (7 Kolom: Nomor Order, Nomor Resi, Nama Packer, Tanggal Packing, Jam Packing, Link Video, Perangkat)
+ *    - "Data Packing" (9 Kolom: Nomor Order, Nomor Resi, Nama Packer, Tanggal Packing, Jam Packing, Link Video, Perangkat, Product, Ceklis Produk)
  *    - "Data Pickup" (9 Kolom: Nomor Order, Nomor Resi, Jenis Pickup, Waktu Pickup, Tanggal Pickup, Jam Pickup, Nama Petugas, Perangkat, Link Bukti Pickup)
  *    - "Data Retur" (11 Kolom: Nomor Order, Nomor Resi, Kondisi, Catatan, Jumlah Foto, Link Foto, Link Video, Nama Petugas, Tanggal Retur, Jam Retur, Perangkat)
  *    - "Daftar Packer" (8 Kolom)
@@ -40,6 +40,7 @@ export const GOOGLE_APPS_SCRIPT_CODE = `/**
  * ============================================================================
  */
 
+const GAS_SCHEMA_VERSION = "2026-12-v9";
 const ROOT_DRIVE_FOLDER_ID = ""; // Opsional: Isi ID Folder Google Drive Anda
 const DEFAULT_ROOT_FOLDER_NAME = "Rekaman_Packing_ECommerce";
 
@@ -102,11 +103,37 @@ function doGet(e) {
       const devices = readDaftarPerangkatRows(ss);
       return jsonResponse({
         status: "ok",
+        schemaVersion: GAS_SCHEMA_VERSION,
+        packingColumns: 9,
         role: auth.session.peran,
         orders: visibleOrders,
         total: visibleOrders.length,
         patterns: patterns,
         devices: devices
+      });
+    }
+
+    if (action === "getPickups") {
+      const auth = validateSessionToken(token, false);
+      if (!auth.valid) {
+        return jsonResponse({ status: "forbidden", message: auth.message });
+      }
+      return jsonResponse({
+        status: "ok",
+        schemaVersion: GAS_SCHEMA_VERSION,
+        pickups: readDataPickupRows(ss)
+      });
+    }
+
+    if (action === "getReturs") {
+      const auth = validateSessionToken(token, false);
+      if (!auth.valid) {
+        return jsonResponse({ status: "forbidden", message: auth.message });
+      }
+      return jsonResponse({
+        status: "ok",
+        schemaVersion: GAS_SCHEMA_VERSION,
+        returs: readDataReturRows(ss)
       });
     }
 
@@ -116,7 +143,7 @@ function doGet(e) {
         return jsonResponse({ status: "forbidden", message: auth.message });
       }
       const allOrders = readDataPackingRows(ss);
-      return jsonResponse({ status: "ok", orders: allOrders, total: allOrders.length });
+      return jsonResponse({ status: "ok", schemaVersion: GAS_SCHEMA_VERSION, orders: allOrders, total: allOrders.length });
     }
 
     if (action === "getLogKejadian" || action === "exportLogKejadian") {
@@ -138,6 +165,18 @@ function doGet(e) {
     return jsonResponse({
       status: "ok",
       service: "PackBukti Google Apps Script API",
+      schemaVersion: GAS_SCHEMA_VERSION,
+      packingColumns: 9,
+      tabs: [
+        TAB_DATA_PACKING,
+        TAB_DATA_PICKUP,
+        TAB_DATA_RETUR,
+        TAB_DAFTAR_PACKER,
+        TAB_LOG_LOGIN,
+        TAB_LOG_KEJADIAN,
+        TAB_POLA_NOMOR,
+        TAB_DAFTAR_PERANGKAT
+      ],
       timestamp: Utilities.formatDate(new Date(), "Asia/Jakarta", "dd/MM/yyyy HH:mm")
     });
   } catch (err) {
@@ -183,10 +222,22 @@ function doPost(e) {
       if (!auth.valid) {
         return jsonResponse({ status: "forbidden", message: auth.message });
       }
-      const folder = getOrCreateRootFolder();
+      const folder = getOrCreateRootFolder(payload.driveRootFolderName || "");
       return jsonResponse({
         status: "ok",
-        message: "Koneksi Google Sheet (Data Packing, Data Pickup, Data Retur, Daftar Perangkat, Daftar Packer, Pola Nomor) & Google Drive berhasil!",
+        schemaVersion: GAS_SCHEMA_VERSION,
+        packingColumns: 9,
+        tabs: [
+          TAB_DATA_PACKING,
+          TAB_DATA_PICKUP,
+          TAB_DATA_RETUR,
+          TAB_DAFTAR_PACKER,
+          TAB_LOG_LOGIN,
+          TAB_LOG_KEJADIAN,
+          TAB_POLA_NOMOR,
+          TAB_DAFTAR_PERANGKAT
+        ],
+        message: "Koneksi Google Sheet (Data Packing 9 Kolom, Data Pickup, Data Retur, Daftar Perangkat, Daftar Packer, Pola Nomor) & Google Drive berhasil!",
         folderName: folder.getName(),
         spreadsheetName: ss.getName()
       });
@@ -203,6 +254,8 @@ function doPost(e) {
       const devices = readDaftarPerangkatRows(ss);
       return jsonResponse({
         status: "ok",
+        schemaVersion: GAS_SCHEMA_VERSION,
+        packingColumns: 9,
         role: auth.session.peran,
         orders: visibleOrders,
         total: visibleOrders.length,
@@ -333,7 +386,7 @@ function doPost(e) {
       const metaInit = payload.metadata || {};
       const mimeInit = String(payload.mimeType || "video/mp4").split(";")[0].trim() || "video/mp4";
       const totalBytesInit = Number(payload.totalBytes || 0);
-      const rootFolderInit = getOrCreateRootFolder();
+      const rootFolderInit = getOrCreateRootFolder(metaInit.driveRootFolderName || "");
       const dateFolderNameInit = normalizeDateFolderDDMMYYYYInGas(metaInit.dateFolder || "");
       const dateFolderInit = getOrCreateSubFolder(rootFolderInit, dateFolderNameInit);
       const orderFolderNameInit = sanitizeFolderName(String(metaInit.orderFolderName || buildDriveOrderFolderNameInGas(metaInit.nomorOrder, metaInit.nomorResi || metaInit.scannedCode)));
@@ -366,6 +419,7 @@ function doPost(e) {
 
       return jsonResponse({
         status: "ok",
+        schemaVersion: GAS_SCHEMA_VERSION,
         uploadUrl: uploadUrl,
         folderPath: "/" + rootFolderInit.getName() + "/" + dateFolderNameInit + "/" + orderFolderNameInit + "/"
       });
@@ -380,6 +434,7 @@ function doPost(e) {
       if (metaFin.awaitingTypeSelection) {
         return jsonResponse({
           status: "ok",
+          schemaVersion: GAS_SCHEMA_VERSION,
           fileId: finalFileId,
           fileUrl: finalFileUrl,
           folderPath: finalFolderPath,
@@ -392,6 +447,7 @@ function doPost(e) {
       const finWrite = writeToDataPackingSheet(ss, metaFin, finalFileUrl);
       return jsonResponse({
         status: "ok",
+        schemaVersion: GAS_SCHEMA_VERSION,
         fileId: finalFileId,
         fileUrl: finalFileUrl,
         folderPath: finalFolderPath,
@@ -407,6 +463,7 @@ function doPost(e) {
       const scanWrite = writeToDataPackingSheet(ss, scanMeta, "");
       return jsonResponse({
         status: "ok",
+        schemaVersion: GAS_SCHEMA_VERSION,
         action: action,
         updatedOrderRows: scanWrite.updatedRows,
         appendedNewRow: scanWrite.appendedNewRow
@@ -418,6 +475,7 @@ function doPost(e) {
       const clsWrite = writeToDataPackingSheet(ss, clsData, clsData.linkVideo || "");
       return jsonResponse({
         status: "ok",
+        schemaVersion: GAS_SCHEMA_VERSION,
         action: "classifyDataPacking",
         updatedOrderRows: clsWrite.updatedRows,
         appendedNewRow: clsWrite.appendedNewRow
@@ -427,7 +485,16 @@ function doPost(e) {
     if (action === "getPickups") {
       return jsonResponse({
         status: "ok",
+        schemaVersion: GAS_SCHEMA_VERSION,
         pickups: readDataPickupRows(ss)
+      });
+    }
+
+    if (action === "getReturs") {
+      return jsonResponse({
+        status: "ok",
+        schemaVersion: GAS_SCHEMA_VERSION,
+        returs: readDataReturRows(ss)
       });
     }
 
@@ -449,7 +516,7 @@ function doPost(e) {
     let fileUrl = meta.driveFileUrl || "";
     let fileId = "";
 
-    const rootFolder = getOrCreateRootFolder();
+    const rootFolder = getOrCreateRootFolder(meta.driveRootFolderName || "");
     const dateFolderName = normalizeDateFolderDDMMYYYYInGas(meta.dateFolder || "");
     const dateFolder = getOrCreateSubFolder(rootFolder, dateFolderName);
     const orderFolderName = sanitizeFolderName(String(meta.orderFolderName || buildDriveOrderFolderNameInGas(meta.nomorOrder, meta.nomorResi || meta.scannedCode)));
@@ -472,6 +539,7 @@ function doPost(e) {
     if (meta.awaitingTypeSelection) {
       return jsonResponse({
         status: "ok",
+        schemaVersion: GAS_SCHEMA_VERSION,
         fileId: fileId,
         fileUrl: fileUrl,
         folderPath: "/" + rootFolder.getName() + "/" + dateFolderName + "/" + orderFolderName + "/",
@@ -485,6 +553,7 @@ function doPost(e) {
 
     return jsonResponse({
       status: "ok",
+      schemaVersion: GAS_SCHEMA_VERSION,
       fileId: fileId,
       fileUrl: fileUrl,
       folderPath: "/" + rootFolder.getName() + "/" + dateFolderName + "/" + orderFolderName + "/",
@@ -552,8 +621,8 @@ function validateSessionToken(token, requireAdmin) {
 }
 
 /**
- * PENGATURAN ZONA WAKTU ASIA/JAKARTA (WIB) DAN STRUKTUR BAKU 5 TAB SHEET
- * (Termasuk Tab Baru "Pola Nomor" 6 Kolom)
+ * PENGATURAN ZONA WAKTU ASIA/JAKARTA (WIB) DAN STRUKTUR BAKU 8 TAB SHEET
+ * (Termasuk Data Packing 9 Kolom, Data Pickup 9 Kolom, Data Retur 11 Kolom, Pola Nomor 6 Kolom)
  */
 function ensureSheetsExist(ss) {
   try {
@@ -628,6 +697,7 @@ function ensureSheetsExist(ss) {
         .setBackground("#0f172a")
         .setFontColor("#ffffff");
     }
+    sheetPacking.setFrozenRows(1);
   }
   setupDataPackingFormatting(sheetPacking);
   // [AKHIR BAGIAN YANG DIGANTI DI Google Apps Script: Tab "Data Packing" 9 Kolom]
@@ -772,49 +842,78 @@ function ensureSheetsExist(ss) {
   }
 
   // 7. Tab "Data Pickup" (9 Kolom: Nomor Order, Nomor Resi, Jenis Pickup, Waktu Pickup, Tanggal Pickup, Jam Pickup, Nama Petugas, Perangkat, Link Bukti Pickup)
+  const headersPickup = [
+    "Nomor Order",
+    "Nomor Resi",
+    "Jenis Pickup",
+    "Waktu Pickup",
+    "Tanggal Pickup",
+    "Jam Pickup",
+    "Nama Petugas",
+    "Perangkat",
+    "Link Bukti Pickup"
+  ];
   let sheetPickup = ss.getSheetByName(TAB_DATA_PICKUP);
   if (!sheetPickup) {
     sheetPickup = ss.insertSheet(TAB_DATA_PICKUP);
-    const headersPickup = [
-      "Nomor Order",
-      "Nomor Resi",
-      "Jenis Pickup",
-      "Waktu Pickup",
-      "Tanggal Pickup",
-      "Jam Pickup",
-      "Nama Petugas",
-      "Perangkat",
-      "Link Bukti Pickup"
-    ];
     sheetPickup.getRange(1, 1, 1, headersPickup.length).setValues([headersPickup])
       .setFontWeight("bold")
       .setBackground("#0f172a")
       .setFontColor("#ffffff");
     sheetPickup.setFrozenRows(1);
     sheetPickup.getRange("A:B").setNumberFormat("@");
+  } else {
+    const existingPickupHeaders = sheetPickup.getRange(1, 1, 1, Math.max(1, sheetPickup.getLastColumn())).getValues()[0];
+    for (let hi = 0; hi < headersPickup.length; hi++) {
+      const label = headersPickup[hi];
+      const aliases = label === "Link Bukti Pickup" ? ["link bukti pickup", "link video", "bukti pickup"] : [label.toLowerCase()];
+      if (findColumnIndexByHeader(existingPickupHeaders, aliases) === -1) {
+        const nextCol = sheetPickup.getLastColumn() + 1;
+        sheetPickup.getRange(1, nextCol).setValue(label)
+          .setFontWeight("bold")
+          .setBackground("#0f172a")
+          .setFontColor("#ffffff");
+      }
+    }
+    sheetPickup.setFrozenRows(1);
+    sheetPickup.getRange("A:B").setNumberFormat("@");
   }
 
   // 8. Tab "Data Retur" (11 Kolom: Nomor Order, Nomor Resi, Kondisi, Catatan, Jumlah Foto, Link Foto, Link Video, Nama Petugas, Tanggal Retur, Jam Retur, Perangkat)
+  const headersRetur = [
+    "Nomor Order",
+    "Nomor Resi",
+    "Kondisi",
+    "Catatan",
+    "Jumlah Foto",
+    "Link Foto",
+    "Link Video",
+    "Nama Petugas",
+    "Tanggal Retur",
+    "Jam Retur",
+    "Perangkat"
+  ];
   let sheetRetur = ss.getSheetByName(TAB_DATA_RETUR);
   if (!sheetRetur) {
     sheetRetur = ss.insertSheet(TAB_DATA_RETUR);
-    const headersRetur = [
-      "Nomor Order",
-      "Nomor Resi",
-      "Kondisi",
-      "Catatan",
-      "Jumlah Foto",
-      "Link Foto",
-      "Link Video",
-      "Nama Petugas",
-      "Tanggal Retur",
-      "Jam Retur",
-      "Perangkat"
-    ];
     sheetRetur.getRange(1, 1, 1, headersRetur.length).setValues([headersRetur])
       .setFontWeight("bold")
       .setBackground("#0f172a")
       .setFontColor("#ffffff");
+    sheetRetur.setFrozenRows(1);
+    sheetRetur.getRange("A:B").setNumberFormat("@");
+  } else {
+    const existingReturHeaders = sheetRetur.getRange(1, 1, 1, Math.max(1, sheetRetur.getLastColumn())).getValues()[0];
+    for (let ri = 0; ri < headersRetur.length; ri++) {
+      const rLabel = headersRetur[ri];
+      if (findColumnIndexByHeader(existingReturHeaders, [rLabel.toLowerCase()]) === -1) {
+        const nextRCol = sheetRetur.getLastColumn() + 1;
+        sheetRetur.getRange(1, nextRCol).setValue(rLabel)
+          .setFontWeight("bold")
+          .setBackground("#0f172a")
+          .setFontColor("#ffffff");
+      }
+    }
     sheetRetur.setFrozenRows(1);
     sheetRetur.getRange("A:B").setNumberFormat("@");
   }
@@ -874,6 +973,76 @@ function readDataPickupRows(ss) {
   return rows;
 }
 
+function readDataReturRows(ss) {
+  var sheet = ss.getSheetByName(TAB_DATA_RETUR);
+  if (!sheet) return [];
+  var data = sheet.getDataRange().getDisplayValues();
+  var richValues = sheet.getDataRange().getRichTextValues();
+  if (data.length <= 1) return [];
+  var headers = data[0];
+  var colOrder = findColumnIndexByHeader(headers, ["nomor order", "no order", "order"]);
+  var colResi = findColumnIndexByHeader(headers, ["nomor resi", "no resi", "resi"]);
+  var colKondisi = findColumnIndexByHeader(headers, ["kondisi"]);
+  var colCatatan = findColumnIndexByHeader(headers, ["catatan"]);
+  var colLinks = findColumnIndexByHeader(headers, ["link foto", "foto"]);
+  var colVideo = findColumnIndexByHeader(headers, ["link video", "video"]);
+  var colPetugas = findColumnIndexByHeader(headers, ["nama petugas", "petugas"]);
+  var colTanggal = findColumnIndexByHeader(headers, ["tanggal retur", "tanggal"]);
+  var colJam = findColumnIndexByHeader(headers, ["jam retur", "jam"]);
+  var colPerangkat = findColumnIndexByHeader(headers, ["perangkat", "device"]);
+
+  var rows = [];
+  for (var i = data.length - 1; i >= 1; i--) {
+    var r = data[i];
+    var ordIdx = colOrder > 0 ? colOrder - 1 : 0;
+    var resiIdx = colResi > 0 ? colResi - 1 : 1;
+    var nomorOrder = String(r[ordIdx] || "").trim();
+    var nomorResi = String(r[resiIdx] || "").trim();
+    if (!nomorOrder && !nomorResi) continue;
+
+    var rawPhotoLinks = String(r[(colLinks > 0 ? colLinks : 6) - 1] || "").trim();
+    var photoParts = rawPhotoLinks ? rawPhotoLinks.split(/\\n|,/) : [];
+    var photos = [];
+    var tglRetur = String(r[(colTanggal > 0 ? colTanggal : 9) - 1] || "").trim();
+    var jamRetur = String(r[(colJam > 0 ? colJam : 10) - 1] || "").trim();
+    for (var pIdx = 0; pIdx < photoParts.length; pIdx++) {
+      var u = String(photoParts[pIdx] || "").trim();
+      if (!u) continue;
+      photos.push({
+        id: "gas_ret_ph_" + i + "_" + (pIdx + 1),
+        fileName: "Retur_Foto_" + (pIdx + 1) + ".jpg",
+        url: u,
+        capturedAt: (tglRetur + " " + jamRetur).trim()
+      });
+    }
+
+    var vidIdx = (colVideo > 0 ? colVideo : 7) - 1;
+    var richVid = richValues[i] && richValues[i][vidIdx] ? richValues[i][vidIdx] : null;
+    var videoUrl = (richVid && richVid.getLinkUrl()) ? richVid.getLinkUrl() : String(r[vidIdx] || "").trim();
+    if (videoUrl === "Lihat video retur") videoUrl = "";
+
+    rows.push({
+      id: "gas_ret_" + i + "_" + (nomorOrder || nomorResi).replace(/[^a-zA-Z0-9]/g, "").slice(0, 16),
+      nomorOrder: nomorOrder,
+      nomorResi: nomorResi,
+      scannedCode: nomorOrder || nomorResi,
+      kondisi: String(r[(colKondisi > 0 ? colKondisi : 3) - 1] || "").trim(),
+      catatan: String(r[(colCatatan > 0 ? colCatatan : 4) - 1] || "").trim(),
+      photos: photos,
+      videoUrl: videoUrl,
+      videoFileName: videoUrl ? ("Retur_Video_" + sanitizeOrderCodeForFileInGas(nomorOrder || nomorResi, "RETUR") + ".mp4") : "",
+      videoDurationSeconds: 0,
+      namaPetugas: String(r[(colPetugas > 0 ? colPetugas : 8) - 1] || "").trim(),
+      tanggalRetur: tglRetur,
+      jamRetur: jamRetur,
+      perangkat: String(r[(colPerangkat > 0 ? colPerangkat : 11) - 1] || "").trim(),
+      timestampMs: Date.now() - i * 1000,
+      uploadStatus: "synced"
+    });
+  }
+  return rows;
+}
+
 function recordPickupToSheetAndDrive(ss, pData) {
   var lock = LockService.getScriptLock();
   lock.waitLock(30000);
@@ -902,7 +1071,7 @@ function recordPickupToSheetAndDrive(ss, pData) {
     var fileId = "";
 
     if (pData.videoBase64 && String(pData.videoBase64).length > 0) {
-      var rootFolder = getOrCreateRootFolder();
+      var rootFolder = getOrCreateRootFolder(pData.driveRootFolderName || "");
       var dateFolderName = normalizeDateFolderDDMMYYYYInGas(pData.dateFolder || "");
       var dateFolder = getOrCreateSubFolder(rootFolder, dateFolderName);
       var orderFolderName = sanitizeFolderName(String(pData.orderFolderName || buildDriveOrderFolderNameInGas(nomorOrder, nomorResi)));
@@ -949,6 +1118,7 @@ function recordPickupToSheetAndDrive(ss, pData) {
 
     return jsonResponse({
       status: "ok",
+      schemaVersion: GAS_SCHEMA_VERSION,
       fileId: fileId,
       fileUrl: fileUrl,
       message: "Data pickup tersimpan di Spreadsheet & Drive."
@@ -983,7 +1153,7 @@ function recordReturToSheetAndDrive(ss, rData) {
     var jamRetur = String(rData.jamRetur || Utilities.formatDate(now, "Asia/Jakarta", "HH:mm")).trim();
     var perangkat = String(rData.perangkat || "").trim();
 
-    var rootFolder = getOrCreateRootFolder();
+    var rootFolder = getOrCreateRootFolder(rData.driveRootFolderName || "");
     var dateFolderName = normalizeDateFolderDDMMYYYYInGas(rData.dateFolder || "");
     var dateFolder = getOrCreateSubFolder(rootFolder, dateFolderName);
     var returRoot = getOrCreateSubFolder(dateFolder, "Retur");
@@ -1069,6 +1239,7 @@ function recordReturToSheetAndDrive(ss, rData) {
 
     return jsonResponse({
       status: "ok",
+      schemaVersion: GAS_SCHEMA_VERSION,
       photoUrls: uploadedPhotoUrls,
       videoUrl: videoUrl,
       folderUrl: itemFolder.getUrl(),
@@ -1259,9 +1430,11 @@ function setupDataPackingFormatting(optSheet) {
 
   sheetPacking.getRange("A:B").setNumberFormat("@");
 
-  var headers = sheetPacking.getRange(1, 1, 1, Math.max(7, sheetPacking.getLastColumn())).getValues()[0];
+  var headers = sheetPacking.getRange(1, 1, 1, Math.max(9, sheetPacking.getLastColumn())).getValues()[0];
   var colTanggal = findColumnIndexByHeader(headers, ["tanggal packing", "tgl packing", "tanggal"]);
   var colJam = findColumnIndexByHeader(headers, ["jam packing", "waktu packing", "jam"]);
+  var colProductFmt = findColumnIndexByHeader(headers, ["product", "produk", "nama produk"]);
+  var colCeklisFmtHeader = findColumnIndexByHeader(headers, ["ceklis produk", "ceklis", "checklist"]);
   var maxRows = Math.max(2, sheetPacking.getMaxRows());
 
   if (colTanggal > 0) {
@@ -1269,6 +1442,12 @@ function setupDataPackingFormatting(optSheet) {
   }
   if (colJam > 0) {
     sheetPacking.getRange(2, colJam, maxRows - 1, 1).setNumberFormat("HH:mm");
+  }
+  if (colProductFmt > 0) {
+    sheetPacking.getRange(2, colProductFmt, maxRows - 1, 1).setNumberFormat("@").setWrap(true);
+  }
+  if (colCeklisFmtHeader > 0) {
+    sheetPacking.getRange(2, colCeklisFmtHeader, maxRows - 1, 1).setNumberFormat("@").setWrap(true);
   }
 // [AKHIR BAGIAN YANG DIGANTI DI Google Apps Script: Format Kolom Tanggal & Jam Packing]
 
@@ -2126,10 +2305,11 @@ function normalizeTimeHHMMInGas(rawVal) {
 }
 
 /**
- * Tulis ke tab "Data Packing" (7 Kolom) dengan LockService berdasarkan NAMA HEADER:
+ * Tulis ke tab "Data Packing" (9 Kolom) dengan LockService berdasarkan NAMA HEADER:
  * - Kolom "Jam Packing" diisi dengan waktu saat packer scan untuk mulai merekam (format HH:mm 24 jam, WIB),
  *   bukan waktu selesai upload (video dari antrean upload tertunda tetap memakai jam saat scan dimulai).
  * - Kolom "Jam Packing" di Google Sheet diformat sebagai jam ("HH:mm") agar bisa diurutkan.
+ * - Kolom "Product" & "Ceklis Produk" (Kolom H & I) diisi secara realtime saat produk terbaca & dicek.
  * - Kolom yang tidak diketahui dibiarkan KOSONG ("") — tidak pernah diisi "-" atau "N/A".
  * - Format teks biasa (@) diterapkan pada sel Nomor Order & Nomor Resi agar angka diawali 0
  *   atau 15+ digit tersimpan utuh sebagai teks.
@@ -2433,17 +2613,21 @@ function readDataPackingRows(ss) {
 }
 // [AKHIR BAGIAN YANG DIGANTI DI Google Apps Script: Penulisan & Pembacaan "Jam Packing"]
 
-function getOrCreateRootFolder() {
+function getOrCreateRootFolder(optRootFolderName) {
   if (ROOT_DRIVE_FOLDER_ID && ROOT_DRIVE_FOLDER_ID.trim() !== "") {
     try {
       return DriveApp.getFolderById(ROOT_DRIVE_FOLDER_ID.trim());
     } catch (e) {}
   }
-  const folders = DriveApp.getFoldersByName(DEFAULT_ROOT_FOLDER_NAME);
+  const cleanCustom = sanitizeFolderName(optRootFolderName || "");
+  const targetName = (optRootFolderName && String(optRootFolderName).trim() !== "" && cleanCustom)
+    ? cleanCustom
+    : DEFAULT_ROOT_FOLDER_NAME;
+  const folders = DriveApp.getFoldersByName(targetName);
   if (folders.hasNext()) {
     return folders.next();
   }
-  return DriveApp.createFolder(DEFAULT_ROOT_FOLDER_NAME);
+  return DriveApp.createFolder(targetName);
 }
 
 function getOrCreateSubFolder(parentFolder, subFolderName) {

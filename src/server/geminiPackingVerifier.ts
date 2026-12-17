@@ -123,12 +123,12 @@ export async function readShippingLabelWithGemini(
             },
             {
               text:
-                'Bacalah label pengiriman e-commerce pada gambar ini secara teliti. ' +
+                'Bacalah label pengiriman e-commerce (Shopee, TikTok Shop, Tokopedia, Lazada, atau resi gudang) pada gambar ini secara teliti, termasuk teks kecil di tabel rincian produk di bagian bawah atau samping barcode. ' +
                 'Ekstrak seluruh item pesanan yang tercetak di bagian daftar produk/SKU/variasi pada label: ' +
                 '1) productName (nama produk singkat & jelas tanpa noise promosi berlebihan), ' +
                 '2) color (warna atau varian warna dalam Bahasa Indonesia, misalnya Hitam, Putih, Navy, Marun, Abu-abu, Krem; tulis "-" jika warna memang tidak tercantum), ' +
-                '3) qty (jumlah pcs berupa bilangan bulat). ' +
-                'Jika label terlalu buram, terpotong, atau tidak ada daftar produk pada gambar, set labelReadable=false dan isi guidance singkat dalam Bahasa Indonesia.',
+                '3) qty (jumlah pcs berupa bilangan bulat, default 1 jika tidak tercetak angka berbeda). ' +
+                'Jika gambar bukan label pengiriman, terlalu buram sehingga huruf tidak terbaca, atau memang tidak ada daftar produk pada label, set labelReadable=false dan isi guidance singkat dalam Bahasa Indonesia.',
             },
           ],
         },

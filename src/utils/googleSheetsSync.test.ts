@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import {
   ALL_SYNCED_SHEET_TABS,
   SHEET_TABS,
+  EXPECTED_GAS_SCHEMA_VERSION,
+  evaluateGasSchemaCompatibility,
   extractSpreadsheetId,
   serializePackingRowsToSheetValues,
   parsePackingRowsFromSheetValues,
@@ -284,4 +286,85 @@ test('ALL_SYNCED_SHEET_TABS includes Data Pickup & Data Retur and parses 8-col/9
   assert.equal(parsedReturs[0].videoUrl, 'https://drive.google.com/file/d/v1/view');
   assert.equal(parsedReturs[0].photos.length, 1);
 });
+
+test('mergePackingRowsInitial backfills blank linkVideo, jamPacking, product, and ceklisProduk from appRows', () => {
+  const sheetRows = [
+    {
+      nomorOrder: '2612175MXJ5PR5',
+      nomorResi: '',
+      namaPacker: 'Andi',
+      tanggalPacking: '17/12/2026',
+      jamPacking: '',
+      linkVideo: '',
+      perangkat: 'HP-Gudang-01',
+      product: '',
+      ceklisProduk: '',
+    },
+  ];
+  const appRows = [
+    {
+      nomorOrder: '2612175MXJ5PR5',
+      nomorResi: '',
+      namaPacker: 'Andi',
+      tanggalPacking: '17/12/2026',
+      jamPacking: '16:50',
+      linkVideo: 'https://drive.google.com/file/d/abc999/view',
+      perangkat: 'HP-Gudang-01',
+      product: 'Kaos Polos ×1',
+      ceklisProduk: '✓ Sesuai',
+    },
+  ];
+  const merged = mergePackingRowsInitial(sheetRows, appRows);
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].linkVideo, 'https://drive.google.com/file/d/abc999/view');
+  assert.equal(merged[0].jamPacking, '16:50');
+  assert.equal(merged[0].product, 'Kaos Polos ×1');
+  assert.equal(merged[0].ceklisProduk, '✓ Sesuai');
+});
+
+test('evaluateGasSchemaCompatibility detects legacy GAS deployments vs current v9 schema', () => {
+  // Forbidden or non-ok payload is ignored (checked = false)
+  const forbidden = evaluateGasSchemaCompatibility({
+    status: 'forbidden',
+    message: 'Token invalid',
+  });
+  assert.equal(forbidden.checked, false);
+  assert.equal(forbidden.outdated, false);
+
+  // Legacy GAS response without schemaVersion -> flagged outdated
+  const legacy = evaluateGasSchemaCompatibility(
+    {
+      status: 'ok',
+      service: 'PackBukti Google Apps Script API',
+      timestamp: '17/12/2026 16:50',
+    },
+    '17/12/2026 17:00'
+  );
+  assert.equal(legacy.checked, true);
+  assert.equal(legacy.outdated, true);
+  assert.ok(legacy.missingFeatures.length >= 2);
+  assert.ok(legacy.summaryMessage.includes(EXPECTED_GAS_SCHEMA_VERSION));
+
+  // Partial 7-column GAS -> flagged outdated
+  const partial7Col = evaluateGasSchemaCompatibility({
+    status: 'ok',
+    schemaVersion: EXPECTED_GAS_SCHEMA_VERSION,
+    packingColumns: 7,
+    tabs: ['Data Packing'],
+  });
+  assert.equal(partial7Col.checked, true);
+  assert.equal(partial7Col.outdated, true);
+
+  // Current v9 GAS -> checked & compatible
+  const current = evaluateGasSchemaCompatibility({
+    status: 'ok',
+    schemaVersion: EXPECTED_GAS_SCHEMA_VERSION,
+    packingColumns: 9,
+    tabs: ['Data Packing', 'Data Pickup', 'Data Retur'],
+  });
+  assert.equal(current.checked, true);
+  assert.equal(current.outdated, false);
+  assert.equal(current.missingFeatures.length, 0);
+});
+
 
