@@ -377,12 +377,14 @@ describe('PackBukti - Ketentuan Label Shopee & Deteksi Otomatis Pola Nomor', () 
       assert.equal(validatePackerPin6Digits(randPin).valid, true);
     }
 
-    // Struktur kolom Data Packing (7 kolom: Jam Packing tepat setelah Tanggal Packing), Daftar Perangkat (3 kolom), & Daftar Packer (8 kolom)
-    assert.equal(SHEET_COLUMNS_DATA_PACKING.length, 7);
+    // Struktur kolom Data Packing (9 kolom: termasuk Product & Ceklis Produk), Daftar Perangkat (3 kolom), & Daftar Packer (8 kolom)
+    assert.equal(SHEET_COLUMNS_DATA_PACKING.length, 9);
     assert.equal(SHEET_COLUMNS_DATA_PACKING[3], 'Tanggal Packing');
     assert.equal(SHEET_COLUMNS_DATA_PACKING[4], 'Jam Packing');
     assert.equal(SHEET_COLUMNS_DATA_PACKING[5], 'Link Video');
     assert.equal(SHEET_COLUMNS_DATA_PACKING[6], 'Perangkat');
+    assert.equal(SHEET_COLUMNS_DATA_PACKING[7], 'Product');
+    assert.equal(SHEET_COLUMNS_DATA_PACKING[8], 'Ceklis Produk');
     assert.equal(SHEET_COLUMNS_DAFTAR_PERANGKAT.length, 3);
     assert.equal(DAFTAR_PACKER_HEADERS_8_COLUMNS.length, 8);
     assert.equal(DAFTAR_PACKER_HEADERS_8_COLUMNS[7], 'Foto Profil');
@@ -424,12 +426,12 @@ describe('PackBukti - Ketentuan Label Shopee & Deteksi Otomatis Pola Nomor', () 
     assert.equal(parsedOld[0].linkVideo, 'https://drive.google.com/old1');
     assert.equal(parsedOld[0].perangkat, 'HP-Gudang-01');
 
-    // 2. Sheet baru 7 kolom (dengan Jam Packing setelah Tanggal Packing)
-    const new7ColTable = [
-      ['Nomor Order', 'Nomor Resi', 'Nama Packer', 'Tanggal Packing', 'Jam Packing', 'Link Video', 'Perangkat'],
-      ['587265943645882362', 'SPXID06445395235B', 'Siti', '20/11/2026', '14:25', 'https://drive.google.com/new1', 'HP-Gudang-01'],
+    // 2. Sheet 7 kolom lama + Sheet 9 kolom baru (dengan Product & Ceklis Produk)
+    const new9ColTable = [
+      ['Nomor Order', 'Nomor Resi', 'Nama Packer', 'Tanggal Packing', 'Jam Packing', 'Link Video', 'Perangkat', 'Product', 'Ceklis Produk'],
+      ['587265943645882362', 'SPXID06445395235B', 'Siti', '20/11/2026', '14:25', 'https://drive.google.com/new1', 'HP-Gudang-01', 'Gena Pants (Hitam) ×1', '✓ Sesuai'],
     ];
-    const parsedNew = parseDataPackingTableByHeaders(new7ColTable);
+    const parsedNew = parseDataPackingTableByHeaders(new9ColTable);
     assert.equal(parsedNew.length, 1);
     assert.equal(parsedNew[0].nomorOrder, '587265943645882362');
     assert.equal(parsedNew[0].nomorResi, 'SPXID06445395235B');
@@ -437,6 +439,8 @@ describe('PackBukti - Ketentuan Label Shopee & Deteksi Otomatis Pola Nomor', () 
     assert.equal(parsedNew[0].jamPacking, '14:25');
     assert.equal(parsedNew[0].linkVideo, 'https://drive.google.com/new1');
     assert.equal(parsedNew[0].perangkat, 'HP-Gudang-01');
+    assert.equal(parsedNew[0].product, 'Gena Pants (Hitam) ×1');
+    assert.equal(parsedNew[0].ceklisProduk, '✓ Sesuai');
 
     // 3. Pengurutan "Terbaru di Atas":
     // - Mengurutkan berdasarkan tanggal DAN jam (terbaru di atas).
@@ -1078,9 +1082,8 @@ describe('PackBukti - Ketentuan Label Shopee & Deteksi Otomatis Pola Nomor', () 
     assert.equal(resInstantReady.nomorResi, '');
     if (resInstantReady.outcome === 'ready_for_instant_recording') {
       assert.equal(resInstantReady.jenisPickup, 'Instant');
-      const fileName = buildPickupVideoFileName(now1, resInstantReady.nomorOrder, 'video/mp4');
-      assert.ok(fileName.startsWith('PICKUP_INSTANT_20261122_150000_261126AN0XTT7G'));
-      assert.ok(fileName.endsWith('.mp4'));
+      const fileName = buildPickupVideoFileName(now1, resInstantReady.nomorOrder, 'video/mp4', 'Andi');
+      assert.equal(fileName, '261126AN0XTT7G_PICKUP_Andi.mp4');
       const instantRec = buildInstantPickupRecord({
         id: 'pkp-instant-1',
         nomorOrder: resInstantReady.nomorOrder,
@@ -1569,6 +1572,46 @@ describe('PackBukti - Ketentuan Label Shopee & Deteksi Otomatis Pola Nomor', () 
     // Semua kosong -> null
     assert.equal(getPrimaryRecordingIdentifier({}), null);
   });
+
+  it('Struktur Folder & Nama File Drive Baru: Tanggal (DD-MM-YYYY) -> No. Order #xxxx -> [No_Order]_PACKING_[PIC] & [No_Order]_PICKUP_[PIC]', async () => {
+    const {
+      getWibDateTimeParts,
+      buildDriveOrderFolderName,
+      buildDriveFolderPath,
+      buildVideoFileName,
+      buildPickupVideoFileName,
+    } = await import('./packingLogic');
+
+    // 2026-12-16T18:00:00Z == 2026-12-17 01:00 WIB -> DD-MM-YYYY = 17-12-2026
+    const wib = getWibDateTimeParts(new Date('2026-12-16T18:00:00.000Z'));
+    assert.equal(wib.dateFolderDDMMYYYY, '17-12-2026');
+    assert.equal(wib.dateCompactFolder, '17-12-2026');
+
+    // Folder order tidak pernah menggandakan tanda #
+    assert.equal(buildDriveOrderFolderName('#261217ORD01', 'SPX111'), 'No. Order #261217ORD01');
+    assert.equal(buildDriveOrderFolderName('', 'SPXID06904542499C'), 'No. Order #SPXID06904542499C');
+
+    // Folder path lengkap DD-MM-YYYY/No. Order #xxxx
+    assert.equal(
+      buildDriveFolderPath('Rekaman_Packing_ECommerce', wib.dateFolderDDMMYYYY, '261217ORD01'),
+      '/Rekaman_Packing_ECommerce/17-12-2026/No. Order #261217ORD01/'
+    );
+
+    // Nama file Packing & Pickup berada di dalam folder order yang sama
+    assert.equal(
+      buildVideoFileName(new Date(), '261217ORD01', 'SPXID123', 1, 'video/mp4', 'Budi Santoso'),
+      '261217ORD01_PACKING_Budi_Santoso.mp4'
+    );
+    assert.equal(
+      buildVideoFileName(new Date(), '261217ORD01', 'SPXID123', 2, 'video/webm', 'Budi Santoso'),
+      '261217ORD01_PACKING_Budi_Santoso_v2.webm'
+    );
+    assert.equal(
+      buildPickupVideoFileName(new Date(), '#261217ORD01', 'video/webm', 'Andi'),
+      '261217ORD01_PICKUP_Andi.webm'
+    );
+  });
 });
+
 
 

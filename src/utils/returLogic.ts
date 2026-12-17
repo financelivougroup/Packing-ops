@@ -26,12 +26,23 @@ export const RETUR_CONDITIONS: ReturCondition[] = [
   'Lainnya',
 ];
 
+export type ReturPhotoStage = 'before' | 'after';
+
+export type ReturCaptureStage =
+  | 'initial_photos'
+  | 'unboxing_video'
+  | 'after_photos'
+  | 'summary';
+
+export const RETUR_INITIAL_PHOTO_TARGET = 3;
+
 export interface ReturPhotoItem {
   id: string;
   fileName: string;
   url: string; // Server URL (/api/returs/media/...) atau Google Drive URL
   localDataUrl?: string; // Preview lokal (compressed JPEG data URL)
   capturedAt: string;
+  stage?: ReturPhotoStage;
 }
 
 export interface ReturRecord {
@@ -370,3 +381,65 @@ export function filterReturRecords(
     })
     .sort((a, b) => (b.timestampMs || 0) - (a.timestampMs || 0));
 }
+
+export function countReturPhotosByStage(
+  photos: Array<{ stage?: ReturPhotoStage }> = []
+): { before: number; after: number; untagged: number; total: number } {
+  let before = 0;
+  let after = 0;
+  let untagged = 0;
+  for (const p of photos) {
+    if (p?.stage === 'before') {
+      before += 1;
+    } else if (p?.stage === 'after') {
+      after += 1;
+    } else {
+      untagged += 1;
+    }
+  }
+  return { before, after, untagged, total: photos.length };
+}
+
+export function getInitialReturCaptureStage(params: {
+  photos?: Array<{ stage?: ReturPhotoStage }>;
+  hasVideo: boolean;
+  isEditingExisting?: boolean;
+}): ReturCaptureStage {
+  const photos = params.photos || [];
+  if (params.isEditingExisting && (photos.length > 0 || params.hasVideo)) {
+    return 'summary';
+  }
+  return 'initial_photos';
+}
+
+export function getNextReturCaptureStage(
+  currentStage: ReturCaptureStage,
+  params: {
+    beforeCount: number;
+    afterCount: number;
+    hasVideo: boolean;
+    initialTarget?: number;
+  }
+): ReturCaptureStage {
+  const target = params.initialTarget ?? RETUR_INITIAL_PHOTO_TARGET;
+  if (currentStage === 'initial_photos') {
+    if (params.beforeCount >= target) {
+      return params.hasVideo ? 'after_photos' : 'unboxing_video';
+    }
+    return 'initial_photos';
+  }
+  if (currentStage === 'unboxing_video') {
+    if (params.hasVideo) {
+      return 'after_photos';
+    }
+    return 'unboxing_video';
+  }
+  if (currentStage === 'after_photos') {
+    if (params.afterCount >= 1) {
+      return 'summary';
+    }
+    return 'after_photos';
+  }
+  return 'summary';
+}
+

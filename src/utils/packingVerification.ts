@@ -553,3 +553,91 @@ export function buildMismatchSignature(
     .join('|');
 }
 
+/**
+ * Mengurai string daftar produk ringkas (dari tab Data Packing, POS Pancake, atau ketikan admin)
+ * menjadi array PackingItemSpec[].
+ * Mendukung format:
+ * - "Kaos Polos (Hitam) ×2, Topi (Navy) ×1"
+ * - "2x Kaos Polos (Hitam); 1x Topi"
+ * - Baris terpisah newline / semicolon / koma
+ */
+export function parseProductListText(rawText: string): PackingItemSpec[] {
+  const cleaned = String(rawText || '').trim();
+  if (!cleaned || cleaned === '-') return [];
+
+  const chunks = cleaned
+    .split(/[\n;|]+|,(?=\s*(?:\d+\s*[x×]\s+|\S.*?[×x]\s*\d+|\S))/i)
+    .map((part) => part.trim())
+    .filter(Boolean);
+
+  const items: PackingItemSpec[] = [];
+  for (const chunk of chunks) {
+    let working = chunk.replace(/^[\-\*\u2022]\s*/, '').trim();
+    if (!working) continue;
+
+    let qty = 1;
+    // Cek qty di awal: "2x Kaos Polos" atau "2 x Kaos Polos"
+    const prefixQty = working.match(/^(\d+)\s*[x×]\s+(.+)$/i);
+    if (prefixQty) {
+      qty = Math.max(1, parseInt(prefixQty[1], 10) || 1);
+      working = prefixQty[2].trim();
+    } else {
+      // Cek qty di akhir: "Kaos Polos (Hitam) ×2" atau "Kaos Polos x 2"
+      const suffixQty = working.match(/^(.+?)\s*[×x]\s*(\d+)\s*(?:pcs?|buah|unit)?$/i);
+      if (suffixQty) {
+        working = suffixQty[1].trim();
+        qty = Math.max(1, parseInt(suffixQty[2], 10) || 1);
+      }
+    }
+
+    let color = '';
+    // Ekstrak varian/warna di dalam kurung terakhir: "Kaos Polos (Hitam)"
+    const parenMatch = working.match(/^(.+?)\s*\(([^()]+)\)\s*$/);
+    if (parenMatch) {
+      working = parenMatch[1].trim();
+      color = parenMatch[2].trim();
+    }
+
+    const productName = working.trim();
+    if (!productName) continue;
+
+    items.push({
+      productName,
+      color,
+      qty,
+    });
+  }
+
+  return items;
+}
+
+/**
+ * Menghasilkan teks status ceklis produk untuk tab "Data Packing" di app & Google Sheet.
+ */
+export function formatProductChecklistStatus(
+  items: PackingItemSpec[],
+  verifiedIndices: number[],
+  qcResult?: PackingVerificationResult | null
+): string {
+  const total = Array.isArray(items) ? items.length : 0;
+  const checkedCount = Array.isArray(verifiedIndices)
+    ? new Set(verifiedIndices.filter((idx) => idx >= 0 && idx < total)).size
+    : 0;
+
+  if (total === 0) {
+    if (qcResult?.status === 'match') return '✓ Sesuai';
+    if (qcResult?.status === 'mismatch') return '✗ Tidak Sesuai';
+    return '';
+  }
+
+  if (qcResult?.status === 'match' || checkedCount >= total) {
+    return '✓ Sesuai';
+  }
+  if (qcResult?.status === 'mismatch') {
+    return '✗ Tidak Sesuai';
+  }
+  if (checkedCount > 0) {
+    return `✓ ${checkedCount}/${total}`;
+  }
+  return '☐ Belum Dicek';
+}

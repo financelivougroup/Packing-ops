@@ -5,10 +5,14 @@ import {
   type OrderRow,
 } from './packingLogic';
 import {
+  RETUR_INITIAL_PHOTO_TARGET,
   buildReturPhotoFileName,
   buildReturVideoFileName,
+  countReturPhotosByStage,
   filterReturRecords,
   findReturForOrderRow,
+  getInitialReturCaptureStage,
+  getNextReturCaptureStage,
   isSameReturPackage,
   resolveReturOrderIdentity,
   upsertReturRecord,
@@ -229,3 +233,69 @@ test('filterReturRecords and filename builders work reliably', () => {
   assert.equal(filterReturRecords(records, '', 'missing_video').length, 1);
   assert.equal(filterReturRecords(records, 'kurang', 'all')[0]?.id, 'r2');
 });
+
+test('staged retur workflow progresses 3x initial photos -> unboxing video -> after photos -> summary', () => {
+  assert.equal(RETUR_INITIAL_PHOTO_TARGET, 3);
+
+  // Fresh scan always starts at initial_photos
+  assert.equal(
+    getInitialReturCaptureStage({ photos: [], hasVideo: false, isEditingExisting: false }),
+    'initial_photos'
+  );
+  // Existing saved record opens at summary
+  assert.equal(
+    getInitialReturCaptureStage({
+      photos: [{ stage: 'before' }, { stage: 'before' }, { stage: 'before' }],
+      hasVideo: true,
+      isEditingExisting: true,
+    }),
+    'summary'
+  );
+
+  // Stay in initial_photos while < 3 before photos
+  assert.equal(
+    getNextReturCaptureStage('initial_photos', {
+      beforeCount: 2,
+      afterCount: 0,
+      hasVideo: false,
+    }),
+    'initial_photos'
+  );
+  // Reach 3 initial photos -> auto-advance to unboxing_video
+  assert.equal(
+    getNextReturCaptureStage('initial_photos', {
+      beforeCount: 3,
+      afterCount: 0,
+      hasVideo: false,
+    }),
+    'unboxing_video'
+  );
+  // Complete unboxing video -> auto-advance to after_photos
+  assert.equal(
+    getNextReturCaptureStage('unboxing_video', {
+      beforeCount: 3,
+      afterCount: 0,
+      hasVideo: true,
+    }),
+    'after_photos'
+  );
+  // Complete >=1 after photo -> ready for summary
+  assert.equal(
+    getNextReturCaptureStage('after_photos', {
+      beforeCount: 3,
+      afterCount: 1,
+      hasVideo: true,
+    }),
+    'summary'
+  );
+
+  const counts = countReturPhotosByStage([
+    { stage: 'before' },
+    { stage: 'before' },
+    { stage: 'before' },
+    { stage: 'after' },
+    {},
+  ]);
+  assert.deepEqual(counts, { before: 3, after: 1, untagged: 1, total: 5 });
+});
+

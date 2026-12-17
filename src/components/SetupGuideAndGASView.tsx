@@ -63,7 +63,9 @@ import {
 } from '../utils/gasTemplate';
 import { getConfiguredScriptUrl } from '../config';
 import { GoogleSheetSyncPanel } from './GoogleSheetSyncPanel';
+import { PancakePosPanel } from './PancakePosPanel';
 import type { GoogleSheetConnectionInfo } from '../utils/googleSheetsSync';
+import type { PancakeConnectionPublicStatus } from '../utils/pancakePos';
 
 // [AWAL BAGIAN YANG DIGANTI DI SetupGuideAndGASView.tsx: Props Foto Profil & Tombol Kembali "‹"]
 interface SetupGuideAndGASViewProps {
@@ -110,6 +112,7 @@ interface PendingRoleChange {
 type SettingsSubPage =
   | 'main'
   | 'google_sheet'
+  | 'pancake'
   | 'roles'
   | 'templates'
   | 'guide'
@@ -134,7 +137,7 @@ const GUIDE_ACCORDION_ITEMS: Array<{
     title: 'Cara Mengisi Nomor Order & Nomor Resi di Google Sheet',
     content: (
       <p>
-        Buka tab <strong className="text-white">&ldquo;Data Packing&rdquo;</strong> (7 kolom) di Google Sheet, lalu tempel (<code className="text-amber-300 font-mono">Ctrl+Shift+V</code> / <em>Tempel nilai saja</em>) daftar <strong>Nomor Order</strong> di <strong>Kolom A</strong> dan <strong>Nomor Resi</strong> di <strong>Kolom B</strong> mulai baris ke-2 (satu order satu baris). Biarkan kolom <em>Nama Packer</em>, <em>Tanggal Packing</em>, <em>Jam Packing</em>, <em>Link Video</em>, dan <em>Perangkat</em> kosong karena kelimanya terisi otomatis saat video selesai diunggah.
+        Buka tab <strong className="text-white">&ldquo;Data Packing&rdquo;</strong> (9 kolom) di Google Sheet, lalu tempel (<code className="text-amber-300 font-mono">Ctrl+Shift+V</code> / <em>Tempel nilai saja</em>) daftar <strong>Nomor Order</strong> di <strong>Kolom A</strong>, <strong>Nomor Resi</strong> di <strong>Kolom B</strong>, dan daftar <strong>Product</strong> di <strong>Kolom H</strong> (opsional, atau terisi otomatis dari POS Pancake / label pengiriman). Biarkan kolom <em>Nama Packer</em>, <em>Tanggal Packing</em>, <em>Jam Packing</em>, <em>Link Video</em>, <em>Perangkat</em>, dan <em>Ceklis Produk</em> terisi otomatis saat rekam &amp; verifikasi selesai.
       </p>
     ),
   },
@@ -215,12 +218,29 @@ export const SetupGuideAndGASView: React.FC<SetupGuideAndGASViewProps> = ({
   const configuredUrl = getConfiguredScriptUrl();
   const [localSheetInfo, setLocalSheetInfo] =
     useState<GoogleSheetConnectionInfo | null>(googleSheetInfo);
+  const [pancakeConfig, setPancakeConfig] =
+    useState<PancakeConnectionPublicStatus | null>(null);
 
   useEffect(() => {
     if (googleSheetInfo) {
       setLocalSheetInfo(googleSheetInfo);
     }
   }, [googleSheetInfo]);
+
+  useEffect(() => {
+    if (!sessionToken) return;
+    fetch('/api/pancake/status', {
+      cache: 'no-store',
+      headers: { Authorization: `Bearer ${sessionToken}` },
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (data?.pancake) {
+          setPancakeConfig(data.pancake as PancakeConnectionPublicStatus);
+        }
+      })
+      .catch(() => {});
+  }, [sessionToken]);
 
   const effectiveSheetInfo = googleSheetInfo ?? localSheetInfo;
   const handleSheetInfoUpdate = useCallback(
@@ -913,6 +933,7 @@ export const SetupGuideAndGASView: React.FC<SetupGuideAndGASViewProps> = ({
   if (subPage !== 'main') {
     const subPageTitles: Record<Exclude<SettingsSubPage, 'main'>, string> = {
       google_sheet: 'Google Sheet (Sync Realtime)',
+      pancake: 'POS Pancake (Integrasi Order)',
       roles: 'Kelola peran & kunci akun',
       templates: 'Template Google Sheet',
       guide: 'Panduan admin',
@@ -1637,7 +1658,31 @@ export const SetupGuideAndGASView: React.FC<SetupGuideAndGASViewProps> = ({
               className="w-full min-h-[54px] px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-slate-800/60 transition-colors cursor-pointer"
             >
               <span className="text-sm font-semibold text-white">
-                Data Packing (7 kolom)
+                Data Packing (9 kolom)
+              </span>
+              <Download className="w-4 h-4 text-amber-400 shrink-0" />
+            </button>
+
+            <button
+              type="button"
+              data-testid="download-template-data-pickup-btn"
+              onClick={() => downloadTemplateCsv('data_pickup')}
+              className="w-full min-h-[54px] px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-slate-800/60 transition-colors cursor-pointer"
+            >
+              <span className="text-sm font-semibold text-white">
+                Data Pickup / Penyerahan (9 kolom)
+              </span>
+              <Download className="w-4 h-4 text-amber-400 shrink-0" />
+            </button>
+
+            <button
+              type="button"
+              data-testid="download-template-data-retur-btn"
+              onClick={() => downloadTemplateCsv('data_retur')}
+              className="w-full min-h-[54px] px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-slate-800/60 transition-colors cursor-pointer"
+            >
+              <span className="text-sm font-semibold text-white">
+                Data Retur (11 kolom)
               </span>
               <Download className="w-4 h-4 text-amber-400 shrink-0" />
             </button>
@@ -1822,6 +1867,15 @@ export const SetupGuideAndGASView: React.FC<SetupGuideAndGASViewProps> = ({
               await onRefreshDevices();
               await onRefreshPackerList();
             }}
+          />
+        )}
+
+        {/* 0B. SUB-HALAMAN: POS PANCAKE (INTEGRASI ORDER) */}
+        {subPage === 'pancake' && (
+          <PancakePosPanel
+            sessionToken={sessionToken}
+            onStatusChange={setPancakeConfig}
+            onOrdersSynced={onRefreshOrderRows}
           />
         )}
 
@@ -2137,6 +2191,50 @@ export const SetupGuideAndGASView: React.FC<SetupGuideAndGASViewProps> = ({
                 {connectionState.connected ? 'Terhubung' : 'Tidak terhubung'}
               </span>
             </span>
+          </button>
+        </div>
+      </div>
+
+      {/* 4B. Grup INTEGRASI POS */}
+      <div className="space-y-1.5">
+        <div className="px-3 text-[11px] font-bold uppercase tracking-wider text-slate-400">
+          INTEGRASI POS
+        </div>
+        <div className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden divide-y divide-slate-800">
+          <button
+            type="button"
+            data-testid="nav-subpage-pancake-btn"
+            onClick={() => setSubPage('pancake')}
+            className="w-full min-h-[54px] px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-slate-800/60 transition-colors cursor-pointer"
+          >
+            <div className="min-w-0">
+              <div className="text-sm font-medium text-white">
+                POS Pancake (Integrasi Order)
+              </div>
+              {pancakeConfig?.connected && pancakeConfig.shopId && (
+                <div className="text-[11px] text-slate-400 truncate max-w-[200px]">
+                  Shop #{pancakeConfig.shopId}
+                </div>
+              )}
+            </div>
+            <div className="inline-flex items-center gap-2 shrink-0">
+              <span
+                data-testid="pancake-nav-status-text"
+                className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-300"
+              >
+                <span
+                  className={`w-2 h-2 rounded-full ${
+                    pancakeConfig?.connected
+                      ? 'bg-emerald-400'
+                      : 'bg-slate-500'
+                  }`}
+                />
+                <span>
+                  {pancakeConfig?.connected ? 'Terhubung' : 'Belum terhubung'}
+                </span>
+              </span>
+              <span className="text-slate-500 text-lg leading-none">›</span>
+            </div>
           </button>
         </div>
       </div>

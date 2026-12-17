@@ -29,6 +29,8 @@ export const SHEET_HEADERS: Record<string, string[]> = {
     'Jam Packing',
     'Link Video',
     'Perangkat',
+    'Product',
+    'Ceklis Produk',
   ],
   [SHEET_TABS.DATA_PICKUP]: [
     'Nomor Order',
@@ -88,6 +90,8 @@ export interface SheetPackingRow {
   jamPacking: string;
   linkVideo: string;
   perangkat: string;
+  product?: string;
+  ceklisProduk?: string;
   sumber?: OrderSource;
 }
 
@@ -243,6 +247,8 @@ export function serializePackingRowsToSheetValues(
       normalizeCell(r.jamPacking),
       normalizeCell(r.linkVideo),
       normalizeCell(r.perangkat),
+      normalizeCell(r.product),
+      normalizeCell(r.ceklisProduk),
     ]),
   ];
 }
@@ -261,6 +267,12 @@ export function parsePackingRowsFromSheetValues(
     (h) => h.includes('video') || h.includes('bukti')
   );
   const idxPerangkat = header.findIndex((h) => h.includes('perangkat'));
+  const idxProduct = header.findIndex(
+    (h) => h === 'product' || h === 'produk' || h.includes('produk') || h.includes('product')
+  );
+  const idxCeklis = header.findIndex(
+    (h) => h.includes('ceklis') || h.includes('checklist') || h.includes('kesesuaian')
+  );
 
   const cOrder = idxOrder >= 0 ? idxOrder : 0;
   const cResi = idxResi >= 0 ? idxResi : 1;
@@ -269,6 +281,8 @@ export function parsePackingRowsFromSheetValues(
   const cJam = idxJam >= 0 ? idxJam : 4;
   const cVideo = idxVideo >= 0 ? idxVideo : 5;
   const cPerangkat = idxPerangkat >= 0 ? idxPerangkat : 6;
+  const cProduct = idxProduct >= 0 ? idxProduct : -1;
+  const cCeklis = idxCeklis >= 0 ? idxCeklis : -1;
 
   const out: SheetPackingRow[] = [];
   for (let i = 1; i < values.length; i++) {
@@ -285,6 +299,8 @@ export function parsePackingRowsFromSheetValues(
       jamPacking: normalizeCell(row[cJam]),
       linkVideo: rawLink && isSafeHttpUrl(rawLink) ? rawLink : '',
       perangkat: normalizeCell(row[cPerangkat]),
+      product: cProduct >= 0 ? normalizeCell(row[cProduct]) : '',
+      ceklisProduk: cCeklis >= 0 ? normalizeCell(row[cCeklis]) : '',
       sumber: detectOrderSource(nomorOrder, nomorResi),
     });
   }
@@ -314,21 +330,43 @@ export function parsePickupRowsFromSheetValues(
   values: unknown[][] | undefined
 ): SheetPickupRow[] {
   if (!Array.isArray(values) || values.length <= 1) return [];
+  const header = (values[0] || []).map((h) => normalizeCell(h).toLowerCase());
+  const findCol = (candidates: string[], fallback: number): number => {
+    for (const c of candidates) {
+      const idx = header.findIndex((h) => h === c || h.includes(c));
+      if (idx >= 0) return idx;
+    }
+    return fallback;
+  };
+
+  const cOrder = findCol(['nomor order', 'no order', 'order'], 0);
+  const cResi = findCol(['nomor resi', 'no resi', 'resi'], 1);
+  const cJenis = findCol(['jenis pickup', 'jenis'], 2);
+  const cWaktu = header.findIndex((h) => h.includes('waktu'));
+  const cTanggal = findCol(['tanggal pickup', 'tanggal'], 4);
+  const cJam = findCol(['jam pickup', 'jam'], 5);
+  const cPetugas = findCol(['nama petugas', 'petugas'], 6);
+  const cPerangkat = findCol(['perangkat', 'device'], 7);
+  const cVideo = findCol(
+    ['link bukti pickup', 'link video', 'bukti pickup', 'video', 'bukti'],
+    8
+  );
+
   const out: SheetPickupRow[] = [];
   for (let i = 1; i < values.length; i++) {
     const row = Array.isArray(values[i]) ? values[i] : [];
-    const nomorOrder = normalizeCell(row[0]);
-    const nomorResi = normalizeCell(row[1]);
+    const nomorOrder = normalizeCell(row[cOrder]);
+    const nomorResi = normalizeCell(row[cResi]);
     if (!nomorOrder && !nomorResi) continue;
-    const jenisRaw = normalizeCell(row[2]).toLowerCase();
+    const jenisRaw = normalizeCell(row[cJenis]).toLowerCase();
     const jenisPickup: 'Reguler' | 'Instant' =
       jenisRaw === 'instant' ? 'Instant' : 'Reguler';
-    const waktuPickup = normalizeCell(row[3]);
-    const tanggalPickup = normalizeCell(row[4]);
-    const jamPickup = normalizeCell(row[5]);
-    const namaPetugas = normalizeCell(row[6]);
-    const perangkat = normalizeCell(row[7]);
-    const rawVideoUrl = normalizeCell(row[8]);
+    const waktuPickup = cWaktu >= 0 ? normalizeCell(row[cWaktu]) : '';
+    const tanggalPickup = normalizeCell(row[cTanggal]);
+    const jamPickup = normalizeCell(row[cJam]);
+    const namaPetugas = normalizeCell(row[cPetugas]);
+    const perangkat = normalizeCell(row[cPerangkat]);
+    const rawVideoUrl = normalizeCell(row[cVideo]);
     const safeVideoUrl =
       rawVideoUrl && (isSafeHttpUrl(rawVideoUrl) || rawVideoUrl.startsWith('/api/'))
         ? rawVideoUrl
@@ -519,21 +557,30 @@ export function mergePackingRowsInitial(
   appRows: SheetPackingRow[]
 ): SheetPackingRow[] {
   if (sheetRows.length === 0) return [...appRows];
-  const merged = [...sheetRows];
-  const existingKeys = new Set<string>();
+  const merged = sheetRows.map((r) => ({ ...r }));
+  const byKey = new Map<string, SheetPackingRow>();
   for (const r of merged) {
-    if (r.nomorOrder) existingKeys.add(`O:${r.nomorOrder.toUpperCase()}`);
-    if (r.nomorResi) existingKeys.add(`R:${r.nomorResi.toUpperCase()}`);
+    if (r.nomorOrder) byKey.set(`O:${r.nomorOrder.toUpperCase()}`, r);
+    if (r.nomorResi) byKey.set(`R:${r.nomorResi.toUpperCase()}`, r);
   }
   for (const r of appRows) {
     const oKey = r.nomorOrder ? `O:${r.nomorOrder.toUpperCase()}` : '';
     const rKey = r.nomorResi ? `R:${r.nomorResi.toUpperCase()}` : '';
-    if ((oKey && existingKeys.has(oKey)) || (rKey && existingKeys.has(rKey))) {
+    const existing =
+      (oKey && byKey.get(oKey)) || (rKey && byKey.get(rKey)) || null;
+    if (existing) {
+      if (!existing.product && r.product) {
+        existing.product = r.product;
+      }
+      if (!existing.ceklisProduk && r.ceklisProduk) {
+        existing.ceklisProduk = r.ceklisProduk;
+      }
       continue;
     }
-    merged.push(r);
-    if (oKey) existingKeys.add(oKey);
-    if (rKey) existingKeys.add(rKey);
+    const copy = { ...r };
+    merged.push(copy);
+    if (oKey) byKey.set(oKey, copy);
+    if (rKey) byKey.set(rKey, copy);
   }
   return merged;
 }
@@ -585,26 +632,45 @@ export function parseReturRowsFromSheetValues(
   values: unknown[][] | undefined
 ): SheetReturRow[] {
   if (!Array.isArray(values) || values.length <= 1) return [];
+  const header = (values[0] || []).map((h) => normalizeCell(h).toLowerCase());
+  const findCol = (candidates: string[], fallback: number): number => {
+    for (const c of candidates) {
+      const idx = header.findIndex((h) => h === c || h.includes(c));
+      if (idx >= 0) return idx;
+    }
+    return fallback;
+  };
+  const cOrder = findCol(['nomor order', 'no order', 'order'], 0);
+  const cResi = findCol(['nomor resi', 'no resi', 'resi'], 1);
+  const cKondisi = findCol(['kondisi'], 2);
+  const cCatatan = findCol(['catatan'], 3);
+  const cLinks = findCol(['link foto', 'foto'], 5);
+  const cVideo = findCol(['link video', 'video'], 6);
+  const cPetugas = findCol(['nama petugas', 'petugas'], 7);
+  const cTanggal = findCol(['tanggal retur', 'tanggal'], 8);
+  const cJam = findCol(['jam retur', 'jam'], 9);
+  const cPerangkat = findCol(['perangkat', 'device'], 10);
+
   const out: SheetReturRow[] = [];
   for (let i = 1; i < values.length; i++) {
     const row = Array.isArray(values[i]) ? values[i] : [];
-    const nomorOrder = normalizeCell(row[0]);
-    const nomorResi = normalizeCell(row[1]);
+    const nomorOrder = normalizeCell(row[cOrder]);
+    const nomorResi = normalizeCell(row[cResi]);
     if (!nomorOrder && !nomorResi) continue;
-    const kondisi = normalizeCell(row[2]);
-    const catatan = normalizeCell(row[3]);
-    const rawLinks = normalizeCell(row[5]);
+    const kondisi = normalizeCell(row[cKondisi]);
+    const catatan = normalizeCell(row[cCatatan]);
+    const rawLinks = normalizeCell(row[cLinks]);
     const photoUrls = rawLinks
       ? rawLinks
           .split(/[\n,]+/)
           .map((s) => s.trim())
           .filter(Boolean)
       : [];
-    const videoUrl = normalizeCell(row[6]);
-    const namaPetugas = normalizeCell(row[7]);
-    const tanggalRetur = normalizeCell(row[8]);
-    const jamRetur = normalizeCell(row[9]);
-    const perangkat = normalizeCell(row[10]);
+    const videoUrl = normalizeCell(row[cVideo]);
+    const namaPetugas = normalizeCell(row[cPetugas]);
+    const tanggalRetur = normalizeCell(row[cTanggal]);
+    const jamRetur = normalizeCell(row[cJam]);
+    const perangkat = normalizeCell(row[cPerangkat]);
 
     out.push({
       id: `ret_sheet_${i}_${(nomorOrder || nomorResi).replace(/[^a-zA-Z0-9]/g, '').slice(0, 16)}`,

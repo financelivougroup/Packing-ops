@@ -1,11 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  ALL_SYNCED_SHEET_TABS,
+  SHEET_TABS,
   extractSpreadsheetId,
   serializePackingRowsToSheetValues,
   parsePackingRowsFromSheetValues,
   serializePickupRowsToSheetValues,
   parsePickupRowsFromSheetValues,
+  serializeReturRowsToSheetValues,
+  parseReturRowsFromSheetValues,
   serializePackersToSheetValues,
   parsePackersFromSheetValues,
   serializeDevicesToSheetValues,
@@ -57,6 +61,8 @@ test('packing rows round-trip preserves leading zeros, empty cells, and blocks u
       jamPacking: '09:15',
       linkVideo: 'https://drive.google.com/file/d/abc123/view',
       perangkat: 'HP-Gudang-01',
+      product: 'Kaos Polos (Hitam) ×1, Topi (Navy) ×2',
+      ceklisProduk: '✓ Sesuai',
     },
     {
       nomorOrder: '261126AN0XTT7G',
@@ -66,16 +72,24 @@ test('packing rows round-trip preserves leading zeros, empty cells, and blocks u
       jamPacking: '14:05',
       linkVideo: 'javascript:alert(1)',
       perangkat: 'HP-Gudang-01',
+      product: 'Celana Chino (Abu) ×1',
+      ceklisProduk: '☐ Belum Dicek',
     },
   ];
   const values = serializePackingRowsToSheetValues(rows);
   assert.equal(values.length, 3);
+  assert.equal(values[0][7], 'Product');
+  assert.equal(values[0][8], 'Ceklis Produk');
   const parsed = parsePackingRowsFromSheetValues(values);
   assert.equal(parsed.length, 2);
   assert.equal(parsed[0].nomorOrder, '001234567890123');
   assert.equal(parsed[0].linkVideo, 'https://drive.google.com/file/d/abc123/view');
+  assert.equal(parsed[0].product, 'Kaos Polos (Hitam) ×1, Topi (Navy) ×2');
+  assert.equal(parsed[0].ceklisProduk, '✓ Sesuai');
   assert.equal(parsed[1].nomorResi, '');
   assert.equal(parsed[1].linkVideo, ''); // unsafe javascript: URL stripped
+  assert.equal(parsed[1].product, 'Celana Chino (Abu) ×1');
+  assert.equal(parsed[1].ceklisProduk, '☐ Belum Dicek');
 });
 
 test('packers round-trip preserves 6-digit PINs with leading zero and status', () => {
@@ -198,3 +212,76 @@ test('computeSyncFingerprint changes when data changes and stays stable otherwis
   assert.equal(fp1, fp2);
   assert.notEqual(fp1, fp3);
 });
+
+test('ALL_SYNCED_SHEET_TABS includes Data Pickup & Data Retur and parses 8-col/9-col pickup & retur sheets accurately', () => {
+  assert.ok(ALL_SYNCED_SHEET_TABS.includes(SHEET_TABS.DATA_PICKUP));
+  assert.ok(ALL_SYNCED_SHEET_TABS.includes(SHEET_TABS.DATA_RETUR));
+
+  // Legacy 8-col Apps Script Data Pickup layout (Link Video before Perangkat)
+  const legacy8Col = [
+    [
+      'Nomor Order',
+      'Nomor Resi',
+      'Jenis Pickup',
+      'Nama Petugas',
+      'Tanggal Pickup',
+      'Jam Pickup',
+      'Link Video',
+      'Perangkat',
+    ],
+    [
+      '261217PKP001',
+      'SPXID12345',
+      'Instant',
+      'Andi',
+      '17/12/2026',
+      '14:20',
+      'https://drive.google.com/file/d/pkp1/view',
+      'HP-Gudang-01',
+    ],
+  ];
+  const parsedLegacy = parsePickupRowsFromSheetValues(legacy8Col);
+  assert.equal(parsedLegacy.length, 1);
+  assert.equal(parsedLegacy[0].namaPetugas, 'Andi');
+  assert.equal(parsedLegacy[0].perangkat, 'HP-Gudang-01');
+  assert.equal(parsedLegacy[0].videoUrl, 'https://drive.google.com/file/d/pkp1/view');
+
+  // Data Retur round-trip
+  const returs = [
+    {
+      id: 'ret-1',
+      nomorOrder: '261217RET001',
+      nomorResi: 'SPXID99999',
+      scannedCode: '261217RET001',
+      sumber: 'Shopee' as const,
+      kondisi: 'Barang Rusak',
+      catatan: 'Segel robek',
+      photos: [
+        {
+          id: 'p1',
+          fileName: 'f1.jpg',
+          url: 'https://drive.google.com/file/d/f1/view',
+          capturedAt: '17/12/2026 11:00',
+        },
+      ],
+      videoUrl: 'https://drive.google.com/file/d/v1/view',
+      videoFileName: 'v1.mp4',
+      videoDurationSeconds: 12,
+      namaPetugas: 'Budi',
+      perangkat: 'HP-Gudang-01',
+      tanggalRetur: '17/12/2026',
+      jamRetur: '11:00',
+      timestampMs: 1700000000000,
+      uploadStatus: 'synced' as const,
+    },
+  ];
+  const parsedReturs = parseReturRowsFromSheetValues(
+    serializeReturRowsToSheetValues(returs)
+  );
+  assert.equal(parsedReturs.length, 1);
+  assert.equal(parsedReturs[0].nomorOrder, '261217RET001');
+  assert.equal(parsedReturs[0].kondisi, 'Barang Rusak');
+  assert.equal(parsedReturs[0].videoUrl, 'https://drive.google.com/file/d/v1/view');
+  assert.equal(parsedReturs[0].photos.length, 1);
+});
+

@@ -20,6 +20,7 @@ import {
   LogKejadianEntry,
   normalizePackerRole,
   buildDriveFolderPath,
+  buildDriveOrderFolderName,
   buildVideoFileName,
   enrichOrderRowsWithRecordings,
   upsertDataPackingRowAfterUpload,
@@ -643,6 +644,15 @@ export function App() {
                 perangkat: item.pickupRecord.perangkat,
                 durasiDetik: item.pickupRecord.durasiDetik || 0,
                 fileName: item.pickupRecord.fileName || '',
+                dateFolder:
+                  item.pickupRecord.dateFolder ||
+                  getWibDateTimeParts(new Date(item.queuedAtMs)).dateFolderDDMMYYYY,
+                orderFolderName:
+                  item.pickupRecord.orderFolderName ||
+                  buildDriveOrderFolderName(
+                    item.pickupRecord.nomorOrder,
+                    item.pickupRecord.nomorResi || item.scannedCode
+                  ),
                 mimeType: item.mimeType || 'video/webm',
                 videoBase64,
                 startedAtIso: new Date(item.queuedAtMs).toISOString(),
@@ -1367,6 +1377,8 @@ export function App() {
                   perangkat: String(
                     effectiveCompletedRec.perangkat ?? ''
                   ).trim(),
+                  product: effectiveCompletedRec.product || '',
+                  ceklisProduk: effectiveCompletedRec.ceklisProduk || '',
                   swapColumns: true,
                 }),
               }).catch(() => {});
@@ -1458,6 +1470,8 @@ export function App() {
                   rec.fileName
                 )}`,
               perangkat: String(rec.perangkat ?? '').trim(),
+              product: rec.product || '',
+              ceklisProduk: rec.ceklisProduk || '',
             }),
           }).catch(() => {});
         }
@@ -1664,6 +1678,62 @@ export function App() {
   );
 
   /**
+   * Sinkronisasi realtime kolom Product & Ceklis Produk ke Data Packing & Google Sheet saat verifikasi berlangsung
+   */
+  const handleProductVerificationSync = useCallback(
+    (
+      matchedOrder: MatchedOrder,
+      productText: string,
+      ceklisProduk: string
+    ) => {
+      const cleanOrder =
+        matchedOrder.nomorOrder && matchedOrder.nomorOrder.trim() !== '-'
+          ? matchedOrder.nomorOrder.trim()
+          : '';
+      const cleanResi =
+        matchedOrder.nomorResi && matchedOrder.nomorResi.trim() !== '-'
+          ? matchedOrder.nomorResi.trim()
+          : '';
+      const cleanScan = (matchedOrder.scannedCode || '').trim();
+
+      if (!cleanOrder && !cleanResi && !cleanScan) return;
+
+      setOrderRows((prevRows) => {
+        const updatedRows = upsertOrderRowRealtime(prevRows, {
+          nomorOrder: cleanOrder,
+          nomorResi: cleanResi,
+          scannedCode: cleanScan,
+          product: productText,
+          ceklisProduk,
+        });
+        saveOrderRows(updatedRows);
+        return updatedRows;
+      });
+
+      if (sessionToken && (typeof navigator === 'undefined' || navigator.onLine)) {
+        fetch('/api/data-packing/update-product-check', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${sessionToken}`,
+          },
+          body: JSON.stringify({
+            scriptUrl: getConfiguredScriptUrl(),
+            nomorOrder: cleanOrder,
+            nomorResi: cleanResi,
+            scannedCode: cleanScan,
+            product: productText,
+            ceklisProduk,
+          }),
+        }).catch(() => {
+          // Tetap tersimpan lokal dan ikut saat video selesai diunggah
+        });
+      }
+    },
+    [sessionToken]
+  );
+
+  /**
    * Callback saat perekaman selesai di layar Scanner
    */
   const handleRecordingFinished = useCallback(
@@ -1673,7 +1743,8 @@ export function App() {
       videoBlob: Blob | null,
       mimeType: string,
       startedAtDate: Date,
-      startedDeviceName: string
+      startedDeviceName: string,
+      productSummary?: { product: string; ceklisProduk: string }
     ) => {
       const finishedAtDate = new Date();
       const startParts = getWibDateTimeParts(startedAtDate);
@@ -1687,13 +1758,20 @@ export function App() {
         matchedOrder.nomorOrder || matchedOrder.scannedCode,
         matchedOrder.nomorResi,
         version,
-        mimeType
+        mimeType,
+        currentPacker
       );
 
+      const dateFolder = startParts.dateFolderDDMMYYYY;
+      const orderFolderName = buildDriveOrderFolderName(
+        matchedOrder.nomorOrder,
+        matchedOrder.nomorResi || matchedOrder.scannedCode
+      );
       const driveFolderPath = buildDriveFolderPath(
         settings.driveRootFolderName,
-        startParts.dateCompactFolder,
-        currentPacker
+        dateFolder,
+        matchedOrder.nomorOrder,
+        matchedOrder.nomorResi || matchedOrder.scannedCode
       );
 
       const recordId = `rec-${Date.now()}-${Math.random()
@@ -1719,6 +1797,10 @@ export function App() {
       const finalResi = isAwaitingType
         ? ''
         : (matchedOrder.nomorResi || '').trim();
+      const finalProduct = String(productSummary?.product || '').trim();
+      const finalCeklisProduk = String(
+        productSummary?.ceklisProduk || ''
+      ).trim();
 
       const newRecord: RecordingRecord = {
         id: recordId,
@@ -1738,8 +1820,12 @@ export function App() {
         awaitingTypeSelection: isAwaitingType,
         driveFileUrl: '',
         driveFolderPath,
+        dateFolder,
+        orderFolderName,
         fileName,
         perangkat: recordedDeviceAtStart,
+        product: finalProduct,
+        ceklisProduk: finalCeklisProduk,
         version,
         isManualInput: matchedOrder.isManual,
         retryCount: 0,
@@ -1762,6 +1848,8 @@ export function App() {
             jamPacking: startParts.jamMenit,
             linkVideo: '',
             perangkat: recordedDeviceAtStart,
+            product: finalProduct,
+            ceklisProduk: finalCeklisProduk,
             sumber: detectOrderSource(finalOrder, finalResi),
           });
           saveOrderRows(updatedRows);
@@ -1846,6 +1934,8 @@ export function App() {
                 finalRec.fileName
               )}`,
             perangkat: String(finalRec.perangkat ?? '').trim(),
+            product: finalRec.product || '',
+            ceklisProduk: finalRec.ceklisProduk || '',
           }),
         }).catch(() => {
           // ignore offline error
@@ -2101,10 +2191,17 @@ export function App() {
         .slice(2, 6)}`;
       const mimeType =
         params.videoBlob?.type || params.mimeType || 'video/webm';
+      const wibStarted = getWibDateTimeParts(params.startedAtDate);
+      const dateFolder = wibStarted.dateFolderDDMMYYYY;
+      const orderFolderName = buildDriveOrderFolderName(
+        params.nomorOrder,
+        params.nomorResi || params.scannedCode
+      );
       const fileName = buildPickupVideoFileName(
         params.startedAtDate,
         params.nomorOrder || params.nomorResi || params.scannedCode,
-        mimeType
+        mimeType,
+        currentPetugas
       );
 
       let localVideoUrl = '';
@@ -2113,17 +2210,21 @@ export function App() {
         localVideoUrl = URL.createObjectURL(params.videoBlob);
       }
 
-      let finalRecord = buildInstantPickupRecord({
-        id: recordId,
-        nomorOrder: params.nomorOrder,
-        nomorResi: params.nomorResi,
-        namaPetugas: currentPetugas,
-        perangkat: currentPerangkat,
-        nowDate: new Date(),
-        durasiDetik: params.durationSeconds,
-        fileName,
-        localVideoUrl,
-      });
+      let finalRecord: PickupRecord = {
+        ...buildInstantPickupRecord({
+          id: recordId,
+          nomorOrder: params.nomorOrder,
+          nomorResi: params.nomorResi,
+          namaPetugas: currentPetugas,
+          perangkat: currentPerangkat,
+          nowDate: new Date(),
+          durasiDetik: params.durationSeconds,
+          fileName,
+          localVideoUrl,
+        }),
+        dateFolder,
+        orderFolderName,
+      };
 
       let syncedToServer = false;
 
@@ -2182,6 +2283,8 @@ export function App() {
                 perangkat: currentPerangkat,
                 durasiDetik: params.durationSeconds,
                 fileName,
+                dateFolder,
+                orderFolderName,
                 mimeType,
                 uploadId,
                 totalChunks,
@@ -2205,6 +2308,8 @@ export function App() {
                 perangkat: currentPerangkat,
                 durasiDetik: params.durationSeconds,
                 fileName,
+                dateFolder,
+                orderFolderName,
                 mimeType,
                 videoBase64,
                 startedAtIso: params.startedAtDate.toISOString(),
@@ -2342,11 +2447,13 @@ export function App() {
               fileName: p.fileName,
               url: p.url,
               capturedAt: p.capturedAt,
+              stage: p.stage,
             })),
             ...payload.newPhotos.map((p) => ({
               id: p.id,
               fileName: p.fileName,
               dataUrl: p.dataUrl,
+              stage: p.stage,
             })),
           ];
 
@@ -2423,6 +2530,7 @@ export function App() {
             url: '',
             localDataUrl: p.dataUrl,
             capturedAt: `${wib.tanggalDDMMYYYY} ${wib.jamMenit}`,
+            stage: p.stage,
           })),
         ],
         videoUrl: '',
@@ -2663,6 +2771,7 @@ export function App() {
               onRefreshOrderRows={refreshOrderRowsSilently}
               recordings={recordings}
               onRecordingStarted={handleRecordingStarted}
+              onProductVerificationSync={handleProductVerificationSync}
               onRecordingFinished={handleRecordingFinished}
               onRecordingCancelled={handleRecordingCancelled}
               onUpdateManualRecord={handleUpdateManualRecord}

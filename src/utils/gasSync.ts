@@ -14,6 +14,8 @@ export interface ScanStartedPayload {
   tanggalPacking: string;
   jamPacking: string;
   perangkat: string;
+  product?: string;
+  ceklisProduk?: string;
   isManualInput: boolean;
 }
 
@@ -124,6 +126,8 @@ export function buildScanStartedPayload(params: {
   tanggalPacking?: string;
   jamPacking?: string;
   perangkat?: string;
+  product?: string;
+  ceklisProduk?: string;
   isManualInput?: boolean;
 }): ScanStartedPayload | null {
   const cleanOrder = String(params.nomorOrder || '').trim();
@@ -145,6 +149,8 @@ export function buildScanStartedPayload(params: {
     tanggalPacking: String(params.tanggalPacking || '').trim(),
     jamPacking: String(params.jamPacking || '').trim(),
     perangkat: String(params.perangkat || '').trim(),
+    product: String(params.product || '').trim(),
+    ceklisProduk: String(params.ceklisProduk || '').trim(),
     isManualInput: Boolean(params.isManualInput),
   };
 }
@@ -164,6 +170,8 @@ export function upsertOrderRowRealtime(
     jamPacking?: string;
     linkVideo?: string;
     perangkat?: string;
+    product?: string;
+    ceklisProduk?: string;
     sumber?: OrderSource;
   }
 ): OrderRow[] {
@@ -192,6 +200,8 @@ export function upsertOrderRowRealtime(
 
     if (!isMatch) return row;
     matched = true;
+    const incomingProduct = String(incoming.product || '').trim();
+    const incomingChecklist = String(incoming.ceklisProduk || '').trim();
     return {
       ...row,
       nomorOrder: row.nomorOrder || cleanOrder,
@@ -205,6 +215,8 @@ export function upsertOrderRowRealtime(
         incoming.perangkat !== undefined && String(incoming.perangkat).trim()
           ? String(incoming.perangkat).trim()
           : row.perangkat,
+      product: incomingProduct || row.product || '',
+      ceklisProduk: incomingChecklist || row.ceklisProduk || '',
       sumber: incoming.sumber || row.sumber,
     };
   });
@@ -220,6 +232,8 @@ export function upsertOrderRowRealtime(
       jamPacking: String(incoming.jamPacking || '').trim(),
       linkVideo: String(incoming.linkVideo || '').trim(),
       perangkat: String(incoming.perangkat || '').trim(),
+      product: String(incoming.product || '').trim(),
+      ceklisProduk: String(incoming.ceklisProduk || '').trim(),
       sumber: incoming.sumber,
     },
     ...updated,

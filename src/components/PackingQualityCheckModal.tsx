@@ -646,6 +646,35 @@ export const PackingQualityCheckModal: React.FC<
                 <span>Upload / Foto Barang</span>
               </button>
             </div>
+
+            {labelItems.length > 0 && verificationResult?.status !== 'match' && (
+              <button
+                type="button"
+                data-testid="qc-manual-mark-match-btn"
+                onClick={() => {
+                  const totalPcs = labelItems.reduce(
+                    (sum, it) => sum + Math.max(1, Number(it.qty) || 1),
+                    0
+                  );
+                  const manualResult: PackingVerificationResult = {
+                    status: 'match',
+                    summary: `Dicek manual sesuai (${labelItems.length} jenis produk, total ${totalPcs} pcs cocok).`,
+                    labelItems,
+                    detectedItems: labelItems,
+                    mismatches: [],
+                    checkedAtIso: new Date().toISOString(),
+                    guidance:
+                      'Packer menandai seluruh produk pada order ini sudah sesuai.',
+                  };
+                  onVerificationResult(manualResult);
+                  onTriggerAlertFeedback('match');
+                }}
+                className="w-full min-h-[42px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold inline-flex items-center justify-center gap-2 cursor-pointer transition-colors"
+              >
+                <CheckCircle2 className="w-4 h-4 shrink-0" />
+                <span>Tandai Semua Produk Sesuai</span>
+              </button>
+            )}
           </div>
         </div>
 

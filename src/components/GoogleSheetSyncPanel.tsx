@@ -204,7 +204,7 @@ export const GoogleSheetSyncPanel: React.FC<GoogleSheetSyncPanelProps> = ({
     setPendingConfirm({
       type: 'create',
       title: 'Buat Google Sheet Baru?',
-      description: `PackBukti akan membuat file Google Sheets baru bernama "${title}" di akun Google Anda berisi 6 tab (${ALL_SYNCED_SHEET_TABS.join(', ')}), menyalin seluruh data saat ini ke dalamnya, dan mengaktifkan sinkronisasi realtime dua arah.`,
+      description: `PackBukti akan membuat file Google Sheets baru bernama "${title}" di akun Google Anda berisi ${ALL_SYNCED_SHEET_TABS.length} tab (${ALL_SYNCED_SHEET_TABS.join(', ')}), menyalin seluruh data saat ini ke dalamnya, dan mengaktifkan sinkronisasi realtime dua arah.`,
       confirmLabel: 'Buat & Sinkronkan',
       spreadsheetTitle: title,
     });
@@ -235,7 +235,7 @@ export const GoogleSheetSyncPanel: React.FC<GoogleSheetSyncPanelProps> = ({
     setPendingConfirm({
       type: 'sync_now',
       title: 'Sinkronkan Data dengan Google Sheet Sekarang?',
-      description: `PackBukti akan mengambil pembaruan terbaru dari Google Sheet "${sheetInfo?.spreadsheetTitle || ''}" dan menulis perubahan data aplikasi ke 6 tab yang terhubung.`,
+      description: `PackBukti akan mengambil pembaruan terbaru dari Google Sheet "${sheetInfo?.spreadsheetTitle || ''}" dan menulis perubahan data aplikasi ke ${ALL_SYNCED_SHEET_TABS.length} tab yang terhubung.`,
       confirmLabel: 'Sinkronkan Sekarang',
     });
   };
@@ -847,8 +847,8 @@ export const GoogleSheetSyncPanel: React.FC<GoogleSheetSyncPanelProps> = ({
           ))}
         </div>
         <p className="text-[11px] text-slate-400 leading-relaxed">
-          Setiap rekaman packing, scan pickup, perubahan anggota, perangkat, dan
-          status panduan langsung dikirim ke Google Sheet dalam hitungan detik.
+          Setiap rekaman packing, penyerahan/pickup, bukti retur, perubahan anggota,
+          perangkat, dan status panduan langsung dikirim ke Google Sheet dalam hitungan detik.
           Perubahan yang Anda ketik langsung di Google Sheet juga otomatis ditarik
           ke seluruh perangkat PackBukti setiap 5 detik.
         </p>

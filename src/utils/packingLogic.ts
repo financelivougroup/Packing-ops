@@ -251,7 +251,7 @@ export const LOG_LOGIN_HEADERS_5_COLUMNS = [
 
 // [AWAL BAGIAN YANG DIGANTI DI src/utils/packingLogic.ts: Struktur 7 Kolom Tab "Data Packing" dengan "Jam Packing"]
 /**
- * Struktur Tab Utama "Data Packing" (7 Kolom):
+ * Struktur Tab Utama "Data Packing" (9 Kolom):
  * 1. Nomor Order
  * 2. Nomor Resi
  * 3. Nama Packer (otomatis)
@@ -259,6 +259,8 @@ export const LOG_LOGIN_HEADERS_5_COLUMNS = [
  * 5. Jam Packing (otomatis saat scan mulai rekam, HH:mm format 24 jam WIB; kosong "" untuk data lama)
  * 6. Link Video (otomatis, tautan "Lihat video")
  * 7. Perangkat (otomatis sesuai perangkat yang terpilih di HP saat rekaman dimulai; kosong jika belum dipilih)
+ * 8. Product (daftar produk/varian/qty dari POS Pancake, label pengiriman, atau Google Sheet)
+ * 9. Ceklis Produk (tanda kesesuaian produk: ✓ Sesuai / ✗ Tidak Sesuai / ☐ Belum Dicek)
  */
 export interface OrderRow {
   nomorOrder: string;
@@ -268,6 +270,8 @@ export interface OrderRow {
   jamPacking?: string; // HH:mm (24 jam WIB saat scan mulai rekam)
   linkVideo?: string;
   perangkat?: string;
+  product?: string;
+  ceklisProduk?: string;
   sumber?: OrderSource;
 }
 
@@ -279,8 +283,10 @@ export const SHEET_COLUMNS_DATA_PACKING = [
   'Jam Packing',
   'Link Video',
   'Perangkat',
+  'Product',
+  'Ceklis Produk',
 ] as const;
-// [AKHIR BAGIAN YANG DIGANTI DI src/utils/packingLogic.ts: Struktur 7 Kolom Tab "Data Packing" dengan "Jam Packing"]
+// [AKHIR BAGIAN YANG DIGANTI DI src/utils/packingLogic.ts: Struktur 9 Kolom Tab "Data Packing"]
 
 /**
  * [BARU] Struktur 3 Kolom Baku Tab "Daftar Perangkat":
@@ -861,6 +867,8 @@ export interface DataPackingHeaderMap {
   jamPackingIdx: number;
   linkVideoIdx: number;
   perangkatIdx: number;
+  productIdx: number;
+  ceklisProdukIdx: number;
 }
 
 export function resolveDataPackingHeaderMap(
@@ -892,6 +900,14 @@ export function resolveDataPackingHeaderMap(
     perangkatIdx: findIdx(
       ['perangkat', 'nama perangkat', 'device'],
       defaultPerangkatIdx
+    ),
+    productIdx: findIdx(
+      ['product', 'produk', 'nama produk', 'daftar produk', 'item'],
+      -1
+    ),
+    ceklisProdukIdx: findIdx(
+      ['ceklis produk', 'ceklis', 'status produk', 'kesesuaian', 'checklist'],
+      -1
     ),
   };
 }
@@ -925,6 +941,14 @@ export function parseDataPackingTableByHeaders(
       perangkat:
         headerMap.perangkatIdx >= 0
           ? String(row[headerMap.perangkatIdx] || '').trim()
+          : '',
+      product:
+        headerMap.productIdx >= 0
+          ? String(row[headerMap.productIdx] || '').trim()
+          : '',
+      ceklisProduk:
+        headerMap.ceklisProdukIdx >= 0
+          ? String(row[headerMap.ceklisProdukIdx] || '').trim()
           : '',
     });
   }
@@ -987,6 +1011,8 @@ export interface RecordingRecord {
   awaitingTypeSelection?: boolean;
   driveFileUrl: string;
   driveFolderPath: string;
+  dateFolder?: string;
+  orderFolderName?: string;
   fileName: string;
   perangkat: string;
   version: number; // 1 = normal, 2+ = _v2, _v3
@@ -995,6 +1021,8 @@ export interface RecordingRecord {
   retryCount: number;
   localVideoUrl?: string;
   previousVideoUrl?: string; // Menyimpan link video lama jika ini adalah rekam ulang
+  product?: string;
+  ceklisProduk?: string;
   sumber?: OrderSource;
 }
 
@@ -1097,10 +1125,11 @@ export function getRecordingStatusBadgeType(
 export function getWibDateTimeParts(date: Date = new Date()): {
   tanggal: string; // YYYY-MM-DD
   tanggalDDMMYYYY: string; // DD/MM/YYYY
+  dateFolderDDMMYYYY: string; // DD-MM-YYYY
   jam: string; // HH:mm:ss
   jamMenit: string; // HH:mm
   waktuLogKejadian: string; // DD/MM/YYYY HH:mm
-  dateCompactFolder: string; // YYYY-MM-DD
+  dateCompactFolder: string; // DD-MM-YYYY
   dateCompactFile: string; // YYYYMMDD
   timeCompactFile: string; // HHmmss
 } {
@@ -1130,16 +1159,18 @@ export function getWibDateTimeParts(date: Date = new Date()): {
 
   const tanggal = `${year}-${month}-${day}`;
   const tanggalDDMMYYYY = `${day}/${month}/${year}`;
+  const dateFolderDDMMYYYY = `${day}-${month}-${year}`;
   const jam = `${hour}:${minute}:${second}`;
   const jamMenit = `${hour}:${minute}`;
 
   return {
     tanggal,
     tanggalDDMMYYYY,
+    dateFolderDDMMYYYY,
     jam,
     jamMenit,
     waktuLogKejadian: `${tanggalDDMMYYYY} ${jamMenit}`,
-    dateCompactFolder: tanggal,
+    dateCompactFolder: dateFolderDDMMYYYY,
     dateCompactFile: `${year}${month}${day}`,
     timeCompactFile: `${hour}${minute}${second}`,
   };
@@ -1752,21 +1783,69 @@ export function evaluateScanStartSafety(
 // [AKHIR BAGIAN YANG DIGANTI DI src/utils/packingLogic.ts: Evaluasi Peringatan Scan Ganda]
 
 /**
- * Buat nama file video yang rapi:
- * YYYYMMDD_HHMMSS_NomorOrder_NomorResi.mp4 (atau _v2.mp4 jika versi > 1)
+ * Membersihkan nomor order / kode menjadi token aman untuk nama file & folder Drive.
+ */
+export function sanitizeDriveOrderCode(
+  rawCode?: string,
+  fallback: string = 'TANPA-ORDER'
+): string {
+  const firstToken =
+    String(rawCode || '')
+      .split(',')
+      .map((s) => s.trim())
+      .find((s) => Boolean(s) && s !== '-') || '';
+  const strippedHash = firstToken.replace(/^#+/, '').trim();
+  const safe = strippedHash
+    .replace(/[\\/:*?"<>|]/g, '_')
+    .replace(/[^a-zA-Z0-9._-]/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 64);
+  return safe || fallback;
+}
+
+/**
+ * Membersihkan nama PIC (Packer / Petugas) untuk dipakai pada nama file Drive.
+ */
+export function sanitizeDrivePicName(
+  picName?: string,
+  fallback: string = 'Packer'
+): string {
+  const safe = String(picName || '')
+    .trim()
+    .replace(/\s+/g, '_')
+    .replace(/[^a-zA-Z0-9_-]/g, '')
+    .slice(0, 40);
+  return safe || fallback;
+}
+
+/**
+ * Format folder order di Google Drive: "No. Order #xxxx"
+ */
+export function buildDriveOrderFolderName(
+  nomorOrder?: string,
+  fallbackCode?: string
+): string {
+  const cleanOrder = sanitizeDriveOrderCode(nomorOrder, '');
+  const cleanFallback = sanitizeDriveOrderCode(fallbackCode, '');
+  const resolvedId = cleanOrder || cleanFallback || 'TANPA-ORDER';
+  return `No. Order #${resolvedId}`;
+}
+
+/**
+ * Buat nama file video packing:
+ * [No_Order]_PACKING_[PIC].mp4 (atau _v2.mp4 jika versi > 1)
  */
 export function buildVideoFileName(
-  date: Date,
+  _date: Date,
   nomorOrder: string,
   nomorResi: string,
   version: number,
-  mimeType: string = 'video/mp4'
+  mimeType: string = 'video/mp4',
+  picName: string = 'Packer'
 ): string {
-  const { dateCompactFile, timeCompactFile } = getWibDateTimeParts(date);
-  const safeOrder =
-    (nomorOrder || '').replace(/[^a-zA-Z0-9_-]/g, '') || 'TANPA-ORDER';
-  const safeResi =
-    (nomorResi || '').replace(/[^a-zA-Z0-9_-]/g, '') || 'TANPA-RESI';
+  const safeOrder = sanitizeDriveOrderCode(nomorOrder || nomorResi, 'TANPA-ORDER');
+  const safePic = sanitizeDrivePicName(picName, 'Packer');
   const versionSuffix = version > 1 ? `_v${version}` : '';
   const lowerMime = String(mimeType || '').toLowerCase();
   const ext =
@@ -1774,28 +1853,28 @@ export function buildVideoFileName(
       ? 'mp4'
       : 'webm';
 
-  return `${dateCompactFile}_${timeCompactFile}_${safeOrder}_${safeResi}${versionSuffix}.${ext}`;
+  return `${safeOrder}_PACKING_${safePic}${versionSuffix}.${ext}`;
 }
 
 /**
  * Buat struktur folder Google Drive otomatis:
- * /Rekaman_Packing_ECommerce/YYYY-MM-DD/Nama_Packer/
+ * /Rekaman_Packing_ECommerce/DD-MM-YYYY/No. Order #xxxx/
  */
 export function buildDriveFolderPath(
   rootFolderName: string,
-  tanggalYMD: string,
-  packerName: string
+  tanggalDDMMYYYY: string,
+  nomorOrderOrCode: string,
+  fallbackCode?: string
 ): string {
   const cleanRoot =
     (rootFolderName || 'Rekaman_Packing_ECommerce')
       .trim()
       .replace(/^\/+|\/+$/g, '') || 'Rekaman_Packing_ECommerce';
-  const cleanPacker =
-    (packerName || 'Packer')
-      .trim()
-      .replace(/\s+/g, '_')
-      .replace(/[^a-zA-Z0-9_-]/g, '') || 'Packer';
-  return `/${cleanRoot}/${tanggalYMD}/${cleanPacker}/`;
+  const cleanDate =
+    (tanggalDDMMYYYY || '').trim().replace(/^\/+|\/+$/g, '') ||
+    getWibDateTimeParts(new Date()).dateFolderDDMMYYYY;
+  const orderFolder = buildDriveOrderFolderName(nomorOrderOrCode, fallbackCode);
+  return `/${cleanRoot}/${cleanDate}/${orderFolder}/`;
 }
 
 // [AWAL BAGIAN YANG DIGANTI DI src/utils/packingLogic.ts: enrichOrderRowsWithRecordings Menghormati Pengosongan Kolom oleh Admin]
@@ -1898,6 +1977,8 @@ export function upsertDataPackingRowAfterUpload(
       jamPacking: formattedJam,
       linkVideo: videoUrl,
       perangkat: cleanPerangkat,
+      product: (rec.product || '').trim() || row.product || '',
+      ceklisProduk: (rec.ceklisProduk || '').trim() || row.ceklisProduk || '',
       sumber: detectOrderSource(mergedOrder, mergedResi),
     };
   });
@@ -1928,6 +2009,8 @@ export function upsertDataPackingRowAfterUpload(
     jamPacking: formattedJam,
     linkVideo: videoUrl,
     perangkat: cleanPerangkat,
+    product: (rec.product || '').trim(),
+    ceklisProduk: (rec.ceklisProduk || '').trim(),
     sumber: detectOrderSource(finalOrder, finalResi),
   };
 
@@ -2461,6 +2544,8 @@ export interface PickupRecord {
   jenisPickup: PickupJenis;
   sumber?: OrderSource;
   fileName?: string;
+  dateFolder?: string;
+  orderFolderName?: string;
   videoUrl?: string;
   localVideoUrl?: string;
   durasiDetik?: number;
@@ -2574,21 +2659,22 @@ export function detectPickupPackageJenis(canonicalResi: string): PickupJenis {
 }
 
 /**
- * Membuat nama file video pickup Instant: PICKUP_INSTANT_YYYYMMDD_HHmmss_[kode].mp4/.webm
+ * Membuat nama file video pickup / penyerahan: [No_Order]_PICKUP_[PIC].mp4/.webm
  */
 export function buildPickupVideoFileName(
-  startedDate: Date,
+  _startedDate: Date,
   primaryCode: string,
-  mimeType: string = 'video/mp4'
+  mimeType: string = 'video/mp4',
+  picName: string = 'Petugas'
 ): string {
-  const parts = getWibDateTimeParts(startedDate);
-  const safeCode =
-    String(primaryCode || '')
-      .trim()
-      .replace(/[^a-zA-Z0-9_-]/g, '') || 'INSTANT';
+  const safeOrder = sanitizeDriveOrderCode(primaryCode, 'INSTANT');
+  const safePic = sanitizeDrivePicName(picName, 'Petugas');
   const lowerMime = String(mimeType || '').toLowerCase();
-  const ext = lowerMime.includes('mp4') ? 'mp4' : 'webm';
-  return `PICKUP_INSTANT_${parts.dateCompactFile}_${parts.timeCompactFile}_${safeCode}.${ext}`;
+  const ext =
+    lowerMime.includes('mp4') || lowerMime.includes('quicktime')
+      ? 'mp4'
+      : 'webm';
+  return `${safeOrder}_PICKUP_${safePic}.${ext}`;
 }
 
 /**

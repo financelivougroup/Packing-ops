@@ -34,6 +34,9 @@ import {
   evaluatePickupScan,
   buildInstantPickupRecord,
   buildPickupVideoFileName,
+  buildDriveOrderFolderName,
+  buildDriveFolderPath,
+  getWibDateTimeParts,
   extractNormalizedCodeTokens,
   detectOrderSource,
   detectNumberTypeByPola,
@@ -85,6 +88,7 @@ import {
 } from './src/utils/returLogic.ts';
 import {
   parseAndValidateImageDataUrl,
+  parseProductListText,
   sanitizePackingItem,
   type PackingItemSpec,
 } from './src/utils/packingVerification.ts';
@@ -92,6 +96,15 @@ import {
   readShippingLabelWithGemini,
   verifyPackedItemsWithGemini,
 } from './src/server/geminiPackingVerifier.ts';
+import {
+  buildPancakeApiUrl,
+  mapPancakeOrderToPackBuktiRow,
+  maskPancakeApiKey,
+  matchPancakeOrderByCode,
+  validatePancakeApiKey,
+  validatePancakeShopId,
+  type PancakeConnectionPublicStatus,
+} from './src/utils/pancakePos.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -466,10 +479,10 @@ function filterServerOrdersBySession(
   );
 }
 
-// [AWAL BAGIAN YANG DIGANTI DI server.ts: Tab Utama "Data Packing" 7 Kolom (dengan "Jam Packing" setelah "Tanggal Packing")]
+// [AWAL BAGIAN YANG DIGANTI DI server.ts: Tab Utama "Data Packing" 9 Kolom (dengan Product & Ceklis Produk)]
 /**
- * Tab Utama "Data Packing" (7 Kolom):
- * Nomor Order | Nomor Resi | Nama Packer | Tanggal Packing | Jam Packing | Link Video | Perangkat
+ * Tab Utama "Data Packing" (9 Kolom):
+ * Nomor Order | Nomor Resi | Nama Packer | Tanggal Packing | Jam Packing | Link Video | Perangkat | Product | Ceklis Produk
  */
 interface ServerDataPackingRow {
   nomorOrder: string;
@@ -479,6 +492,8 @@ interface ServerDataPackingRow {
   jamPacking: string; // HH:mm (24 jam WIB saat scan mulai rekam; kosong "" untuk baris lama)
   linkVideo: string;
   perangkat: string;
+  product?: string;
+  ceklisProduk?: string;
   sumber?: OrderSource;
 }
 
@@ -491,6 +506,8 @@ const serverDataPackingRows: ServerDataPackingRow[] = [
     jamPacking: '09:15',
     linkVideo: 'https://drive.google.com/file/d/1PackBuktiSampleVideo01/view',
     perangkat: 'HP-Gudang-01',
+    product: 'Gena Pants (Hitam) ×1',
+    ceklisProduk: '✓ Sesuai',
     sumber: 'Shopee',
   },
   {
@@ -501,6 +518,8 @@ const serverDataPackingRows: ServerDataPackingRow[] = [
     jamPacking: '10:42',
     linkVideo: 'https://drive.google.com/file/d/1PackBuktiSampleVideo02/view',
     perangkat: 'HP-Gudang-01',
+    product: 'Kaos Polos (Putih) ×2',
+    ceklisProduk: '✓ Sesuai',
     sumber: 'Lainnya',
   },
   {
@@ -511,6 +530,8 @@ const serverDataPackingRows: ServerDataPackingRow[] = [
     jamPacking: '11:20',
     linkVideo: 'https://drive.google.com/file/d/1PackBuktiSampleVideo03/view',
     perangkat: 'HP-Gudang-01',
+    product: 'Kemeja Linen (Cream) ×1',
+    ceklisProduk: '✓ Sesuai',
     sumber: 'TikTok',
   },
   {
@@ -521,10 +542,12 @@ const serverDataPackingRows: ServerDataPackingRow[] = [
     jamPacking: '14:05',
     linkVideo: 'https://drive.google.com/file/d/1PackBuktiSampleVideo04/view',
     perangkat: 'HP-Gudang-01',
+    product: 'Setelan Kulot (Navy) ×1',
+    ceklisProduk: '✓ Sesuai',
     sumber: 'Shopee',
   },
 ];
-// [AKHIR BAGIAN YANG DIGANTI DI server.ts: Tab Utama "Data Packing" 7 Kolom]
+// [AKHIR BAGIAN YANG DIGANTI DI server.ts: Tab Utama "Data Packing" 9 Kolom]
 
 /**
  * Tab "Pickup" (Penyerahan Paket — Jalur A Reguler Tanpa Video & Jalur B Instant Dengan Video):
@@ -545,6 +568,8 @@ interface ServerPickupRecord {
   videoUrl?: string;
   durasiDetik?: number;
   durasiFormatted?: string;
+  dateFolder?: string;
+  orderFolderName?: string;
 }
 
 const serverPickupRecords: ServerPickupRecord[] = [];
@@ -609,6 +634,48 @@ let sheetPushDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 let sheetPollIntervalTimer: ReturnType<typeof setInterval> | null = null;
 let isSheetSyncInProgress = false;
 let lastSyncedFingerprint = '';
+
+// Konfigurasi POS Pancake (API Key disimpan HANYA di memori / env server, tidak pernah ditulis ke disk atau dikirim ke browser)
+interface ServerPancakeConfig {
+  connected: boolean;
+  shopId: string;
+  shopName: string;
+  autoLookupOnScan: boolean;
+  lastSyncedAt: string | null;
+  lastError: string | null;
+  syncedOrdersCount: number;
+}
+
+const serverPancakeConfig: ServerPancakeConfig = {
+  connected: Boolean(
+    String(process.env.PANCAKE_SHOP_ID || '').trim() &&
+      String(process.env.PANCAKE_API_KEY || '').trim()
+  ),
+  shopId: String(process.env.PANCAKE_SHOP_ID || '').trim(),
+  shopName: '',
+  autoLookupOnScan: true,
+  lastSyncedAt: null,
+  lastError: null,
+  syncedOrdersCount: 0,
+};
+
+let activePancakeApiKey: string = String(process.env.PANCAKE_API_KEY || '').trim();
+
+function getPublicPancakeConfig(): PancakeConnectionPublicStatus {
+  const effectiveKey =
+    activePancakeApiKey || String(process.env.PANCAKE_API_KEY || '').trim();
+  const hasCreds = Boolean(serverPancakeConfig.shopId && effectiveKey);
+  return {
+    connected: Boolean(serverPancakeConfig.connected && hasCreds),
+    shopId: serverPancakeConfig.shopId,
+    shopName: serverPancakeConfig.shopName,
+    maskedApiKey: hasCreds ? maskPancakeApiKey(effectiveKey) : '',
+    autoLookupOnScan: serverPancakeConfig.autoLookupOnScan,
+    lastSyncedAt: serverPancakeConfig.lastSyncedAt,
+    lastError: serverPancakeConfig.lastError,
+    syncedOrdersCount: serverPancakeConfig.syncedOrdersCount,
+  };
+}
 
 function formatWibDateTimeShort(date: Date): string {
   try {
@@ -766,7 +833,7 @@ async function ensurePackBuktiSheetTabs(
 }
 
 const SHEET_RANGES_FOR_SYNC = [
-  `'${SHEET_TABS.DATA_PACKING}'!A:G`,
+  `'${SHEET_TABS.DATA_PACKING}'!A:I`,
   `'${SHEET_TABS.DATA_PICKUP}'!A:I`,
   `'${SHEET_TABS.DATA_RETUR}'!A:K`,
   `'${SHEET_TABS.DAFTAR_PACKER}'!A:H`,
@@ -780,7 +847,7 @@ async function pushAllTabsToGoogleSheet(
   accessToken: string
 ): Promise<void> {
   // Bersihkan area lama lalu tulis data terbaru dengan RAW agar 0 di depan & angka 18 digit tetap utuh
-  const clearRes = await googleSheetsFetch(
+  let clearRes = await googleSheetsFetch(
     `spreadsheets/${encodeURIComponent(spreadsheetId)}/values:batchClear`,
     accessToken,
     {
@@ -790,6 +857,20 @@ async function pushAllTabsToGoogleSheet(
       }),
     }
   );
+  if (clearRes.status === 400) {
+    // Pastikan tab baru (seperti Data Pickup / Data Retur) dibuat di spreadsheet yang sudah pernah terhubung
+    await ensurePackBuktiSheetTabs(spreadsheetId, accessToken);
+    clearRes = await googleSheetsFetch(
+      `spreadsheets/${encodeURIComponent(spreadsheetId)}/values:batchClear`,
+      accessToken,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          ranges: [...SHEET_RANGES_FOR_SYNC],
+        }),
+      }
+    );
+  }
   if (clearRes.status === 401) {
     handleGoogleApiUnauthorized();
     throw Object.assign(new Error('Sesi Google kedaluwarsa.'), { statusCode: 401 });
@@ -868,10 +949,17 @@ async function pullAllTabsFromGoogleSheet(
   const query = SHEET_RANGES_FOR_SYNC.map(
     (r) => `ranges=${encodeURIComponent(r)}`
   ).join('&');
-  const res = await googleSheetsFetch(
+  let res = await googleSheetsFetch(
     `spreadsheets/${encodeURIComponent(spreadsheetId)}/values:batchGet?${query}`,
     accessToken
   );
+  if (res.status === 400) {
+    await ensurePackBuktiSheetTabs(spreadsheetId, accessToken);
+    res = await googleSheetsFetch(
+      `spreadsheets/${encodeURIComponent(spreadsheetId)}/values:batchGet?${query}`,
+      accessToken
+    );
+  }
   if (res.status === 401) {
     handleGoogleApiUnauthorized();
     throw Object.assign(new Error('Sesi Google kedaluwarsa.'), { statusCode: 401 });
@@ -1102,10 +1190,23 @@ function loadPersistedDb(): void {
     if (!raw.trim()) return;
     const parsed = JSON.parse(raw);
     if (Array.isArray(parsed.orders) && parsed.orders.length > 0) {
+      const seedSnapshotByKey = new Map<string, ServerDataPackingRow>();
+      for (const seed of serverDataPackingRows) {
+        if (seed.nomorOrder) {
+          seedSnapshotByKey.set(`o:${seed.nomorOrder.trim().toLowerCase()}`, seed);
+        }
+        if (seed.nomorResi) {
+          seedSnapshotByKey.set(`r:${seed.nomorResi.trim().toLowerCase()}`, seed);
+        }
+      }
       serverDataPackingRows.length = 0;
       for (const r of parsed.orders) {
         const nomorOrder = String(r.nomorOrder ?? '').trim();
         const nomorResi = String(r.nomorResi ?? '').trim();
+        const seedMatch =
+          (nomorOrder && seedSnapshotByKey.get(`o:${nomorOrder.toLowerCase()}`)) ||
+          (nomorResi && seedSnapshotByKey.get(`r:${nomorResi.toLowerCase()}`)) ||
+          undefined;
         serverDataPackingRows.push({
           nomorOrder,
           nomorResi,
@@ -1114,6 +1215,9 @@ function loadPersistedDb(): void {
           jamPacking: String(r.jamPacking ?? '').trim(),
           linkVideo: String(r.linkVideo ?? '').trim(),
           perangkat: String(r.perangkat ?? '').trim(),
+          product: String(r.product ?? '').trim() || seedMatch?.product || '',
+          ceklisProduk:
+            String(r.ceklisProduk ?? '').trim() || seedMatch?.ceklisProduk || '',
           sumber:
             r.sumber === 'Shopee' || r.sumber === 'TikTok' || r.sumber === 'Lainnya'
               ? r.sumber
@@ -1460,6 +1564,8 @@ function upsertServerDataPackingRow(params: {
   jamPacking?: unknown;
   linkVideo?: unknown;
   perangkat?: unknown;
+  product?: unknown;
+  ceklisProduk?: unknown;
   isManualInput?: boolean;
   preserveExistingLinkIfEmpty?: boolean;
 }): { matchedCount: number; appendedNewRow: boolean; oldLinksFound: string[] } {
@@ -1477,6 +1583,8 @@ function upsertServerDataPackingRow(params: {
   const tanggalStarted = String(params.tanggalPacking || tanggalDDMMYYYY).trim();
   const jamStarted = normalizeServerTimeHHMM(params.jamPacking) || jamHHMM;
   const incomingLink = String(params.linkVideo || '').trim();
+  const incomingProduct = String(params.product || '').trim();
+  const incomingChecklist = String(params.ceklisProduk || '').trim();
 
   let matchedCount = 0;
   const oldLinksFound: string[] = [];
@@ -1511,6 +1619,8 @@ function upsertServerDataPackingRow(params: {
         }
       }
       if (perangkatStarted) row.perangkat = perangkatStarted;
+      if (incomingProduct) row.product = incomingProduct;
+      if (incomingChecklist) row.ceklisProduk = incomingChecklist;
       row.sumber = detectOrderSource(row.nomorOrder, row.nomorResi);
       matchedCount++;
     }
@@ -1526,6 +1636,8 @@ function upsertServerDataPackingRow(params: {
       jamPacking: jamStarted,
       linkVideo: incomingLink,
       perangkat: perangkatStarted,
+      product: incomingProduct,
+      ceklisProduk: incomingChecklist,
       sumber: detectOrderSource(targetOrderRaw, targetResiClean),
     });
     matchedCount = 1;
@@ -3084,6 +3196,10 @@ async function startServer() {
 
     try {
       isSheetSyncInProgress = true;
+      await ensurePackBuktiSheetTabs(
+        serverGoogleSheetConfig.spreadsheetId,
+        activeGoogleAccessToken
+      );
       const changed = await pullAllTabsFromGoogleSheet(
         serverGoogleSheetConfig.spreadsheetId,
         activeGoogleAccessToken,
@@ -3292,15 +3408,30 @@ async function startServer() {
               jamPacking: normalizeServerTimeHHMM(r.jamPacking),
               linkVideo: String(r.linkVideo ?? '').trim(),
               perangkat: String(r.perangkat ?? '').trim(),
+              product: String(r.product ?? '').trim(),
+              ceklisProduk: String(r.ceklisProduk ?? '').trim(),
               sumber: detectOrderSource(nomorOrder, nomorResi),
             };
           });
 
+          const mergedOrders = mergePackingRowsInitial(
+            remoteOrders,
+            serverDataPackingRows
+          ).map((row) => ({
+            ...row,
+            sumber: detectOrderSource(row.nomorOrder, row.nomorResi),
+          }));
+
           if (auth.session.peran === 'Admin') {
             serverDataPackingRows.length = 0;
-            serverDataPackingRows.push(...remoteOrders);
+            serverDataPackingRows.push(...mergedOrders);
             persistDbToDisk();
           }
+
+          const visibleOrders = filterServerOrdersBySession(
+            mergedOrders,
+            auth.session
+          );
 
           let cleanPatterns: ServerPolaNomorRow[] = serverPolaNomorRows;
           if (Array.isArray(parsed.data.patterns) && parsed.data.patterns.length > 0) {
@@ -3323,8 +3454,8 @@ async function startServer() {
             status: 'ok',
             source: 'gas',
             role: auth.session.peran,
-            orders: remoteOrders,
-            total: remoteOrders.length,
+            orders: visibleOrders,
+            total: visibleOrders.length,
             patterns: cleanPatterns,
             devices:
               Array.isArray(parsed.data.devices) && parsed.data.devices.length > 0
@@ -3370,6 +3501,8 @@ async function startServer() {
       tanggalPacking,
       jamPacking,
       perangkat,
+      product,
+      ceklisProduk,
       isManualInput,
     } = req.body || {};
 
@@ -3387,6 +3520,8 @@ async function startServer() {
     const effectiveTanggal = String(tanggalPacking || tanggalDDMMYYYY).trim();
     const effectiveJam = normalizeServerTimeHHMM(jamPacking) || jamHHMM;
     const effectivePerangkat = String(perangkat ?? '').trim();
+    const effectiveProduct = String(product || '').trim();
+    const effectiveChecklist = String(ceklisProduk || '').trim();
 
     await withServerScriptLock(() => {
       upsertServerDataPackingRow({
@@ -3398,6 +3533,8 @@ async function startServer() {
         jamPacking: effectiveJam,
         linkVideo: '',
         perangkat: effectivePerangkat,
+        product: effectiveProduct,
+        ceklisProduk: effectiveChecklist,
         isManualInput: Boolean(isManualInput),
         preserveExistingLinkIfEmpty: true,
       });
@@ -3416,6 +3553,8 @@ async function startServer() {
           tanggalPackingStarted: effectiveTanggal,
           jamPackingStarted: effectiveJam,
           perangkat: effectivePerangkat,
+          product: effectiveProduct,
+          ceklisProduk: effectiveChecklist,
           isManualInput: Boolean(isManualInput),
           awaitingTypeSelection: false,
           driveFileUrl: '',
@@ -3444,6 +3583,358 @@ async function startServer() {
       syncedToGas,
       orders: filterServerOrdersBySession(serverDataPackingRows, auth.session),
     });
+  });
+
+  /**
+   * Perbarui kolom Product dan Ceklis Produk secara realtime saat scan / verifikasi QC berjalan
+   */
+  app.post('/api/data-packing/update-product-check', async (req, res) => {
+    const auth = verifyRequestToken(req, false);
+    if (!auth.valid) {
+      return res.status(auth.status).json(auth.body);
+    }
+
+    const {
+      scriptUrl,
+      nomorOrder,
+      nomorResi,
+      scannedCode,
+      product,
+      ceklisProduk,
+    } = req.body || {};
+
+    const cleanOrder = cleanColumnNumber(nomorOrder);
+    const cleanResi = cleanColumnNumber(nomorResi);
+    const cleanScan = cleanColumnNumber(scannedCode);
+    const cleanProduct = String(product || '').trim();
+    const cleanChecklist = String(ceklisProduk || '').trim();
+
+    if (!cleanOrder && !cleanResi && !cleanScan) {
+      return res.status(400).json({
+        status: 'error',
+        message: 'Nomor Order atau Nomor Resi wajib diisi.',
+      });
+    }
+
+    await withServerScriptLock(() => {
+      upsertServerDataPackingRow({
+        nomorOrder: cleanOrder,
+        nomorResi: cleanResi,
+        scannedCode: cleanScan,
+        product: cleanProduct,
+        ceklisProduk: cleanChecklist,
+        preserveExistingLinkIfEmpty: true,
+      });
+      broadcastRealtimeSync('product_checklist_updated');
+    });
+
+    const effectiveScriptUrl = getServerGasScriptUrl(scriptUrl);
+    if (effectiveScriptUrl) {
+      try {
+        await fetch(effectiveScriptUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify({
+            action: 'updateDataPackingProduct',
+            token: auth.session.token,
+            metadata: {
+              nomorOrder: cleanOrder,
+              nomorResi: cleanResi,
+              scannedCode: cleanScan || cleanOrder || cleanResi,
+              product: cleanProduct,
+              ceklisProduk: cleanChecklist,
+            },
+          }),
+        });
+      } catch {
+        // Tetap aman tersimpan lokal
+      }
+    }
+
+    return res.json({
+      status: 'ok',
+      orders: filterServerOrdersBySession(serverDataPackingRows, auth.session),
+    });
+  });
+
+  /**
+   * ==========================================================================
+   * INTEGRASI POS PANCAKE (Koneksi Shop ID + API Key Server-Side & Tarik Order)
+   * ==========================================================================
+   */
+  app.get('/api/pancake/status', (req, res) => {
+    const auth = verifyRequestToken(req, true);
+    if (!auth.valid) {
+      return res.status(auth.status).json(auth.body);
+    }
+    return res.json({
+      status: 'ok',
+      pancake: getPublicPancakeConfig(),
+    });
+  });
+
+  app.post('/api/pancake/connect', async (req, res) => {
+    const auth = verifyRequestToken(req, true);
+    if (!auth.valid) {
+      return res.status(auth.status).json(auth.body);
+    }
+
+    const shopCheck = validatePancakeShopId(req.body?.shopId);
+    if (!shopCheck.valid) {
+      return res.status(400).json({ status: 'error', message: shopCheck.error });
+    }
+    const incomingKeyRaw = String(req.body?.apiKey || '').trim();
+    const resolvedKey =
+      incomingKeyRaw ||
+      activePancakeApiKey ||
+      String(process.env.PANCAKE_API_KEY || '').trim();
+    const keyCheck = validatePancakeApiKey(resolvedKey);
+    if (!keyCheck.valid) {
+      return res.status(400).json({ status: 'error', message: keyCheck.error });
+    }
+
+    try {
+      const testUrl = buildPancakeApiUrl(
+        `shops/${encodeURIComponent(shopCheck.shopId)}/orders`,
+        {
+          api_key: keyCheck.apiKey,
+          page_size: 1,
+          page_number: 1,
+        }
+      );
+      const apiRes = await fetch(testUrl, {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+      });
+      const apiJson = (await apiRes.json().catch(() => ({}))) as {
+        success?: boolean;
+        message?: string;
+        error?: string;
+        data?: unknown[];
+      };
+
+      if (!apiRes.ok || apiJson.success === false) {
+        const errMsg =
+          apiJson.message ||
+          apiJson.error ||
+          `POS Pancake menolak koneksi (HTTP ${apiRes.status}). Periksa Shop ID & API Key Anda.`;
+        serverPancakeConfig.lastError = errMsg;
+        return res.status(400).json({ status: 'error', message: errMsg });
+      }
+
+      serverPancakeConfig.connected = true;
+      serverPancakeConfig.shopId = shopCheck.shopId;
+      serverPancakeConfig.shopName = `Shop ${shopCheck.shopId}`;
+      serverPancakeConfig.autoLookupOnScan = req.body?.autoLookupOnScan !== false;
+      serverPancakeConfig.lastError = null;
+      activePancakeApiKey = keyCheck.apiKey;
+
+      return res.json({
+        status: 'ok',
+        message: 'POS Pancake berhasil terhubung!',
+        pancake: getPublicPancakeConfig(),
+      });
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? `Gagal menghubungi POS Pancake: ${err.message}`
+          : 'Gagal menghubungi server POS Pancake.';
+      serverPancakeConfig.lastError = msg;
+      return res.status(502).json({ status: 'error', message: msg });
+    }
+  });
+
+  app.post('/api/pancake/disconnect', (req, res) => {
+    const auth = verifyRequestToken(req, true);
+    if (!auth.valid) {
+      return res.status(auth.status).json(auth.body);
+    }
+    serverPancakeConfig.connected = false;
+    serverPancakeConfig.shopId = '';
+    serverPancakeConfig.shopName = '';
+    serverPancakeConfig.lastError = null;
+    activePancakeApiKey = '';
+    return res.json({
+      status: 'ok',
+      pancake: getPublicPancakeConfig(),
+    });
+  });
+
+  app.post('/api/pancake/sync-orders', async (req, res) => {
+    const auth = verifyRequestToken(req, true);
+    if (!auth.valid) {
+      return res.status(auth.status).json(auth.body);
+    }
+    const effectiveKey =
+      activePancakeApiKey || String(process.env.PANCAKE_API_KEY || '').trim();
+    if (!serverPancakeConfig.connected || !serverPancakeConfig.shopId || !effectiveKey) {
+      return res.status(400).json({
+        status: 'error',
+        message: 'POS Pancake belum terhubung. Masukkan Shop ID & API Key terlebih dahulu.',
+      });
+    }
+
+    try {
+      const pageSize = Math.min(100, Math.max(10, Number(req.body?.pageSize) || 50));
+      const ordersUrl = buildPancakeApiUrl(
+        `shops/${encodeURIComponent(serverPancakeConfig.shopId)}/orders`,
+        {
+          api_key: effectiveKey,
+          page_size: pageSize,
+          page_number: 1,
+        }
+      );
+      const apiRes = await fetch(ordersUrl, {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+      });
+      const apiJson = (await apiRes.json().catch(() => ({}))) as {
+        success?: boolean;
+        message?: string;
+        data?: unknown[];
+      };
+      if (!apiRes.ok || apiJson.success === false || !Array.isArray(apiJson.data)) {
+        const errMsg =
+          apiJson.message || `Gagal menarik order POS Pancake (HTTP ${apiRes.status}).`;
+        serverPancakeConfig.lastError = errMsg;
+        return res.status(502).json({ status: 'error', message: errMsg });
+      }
+
+      let importedCount = 0;
+      await withServerScriptLock(() => {
+        for (const rawOrder of apiJson.data || []) {
+          const mapped = mapPancakeOrderToPackBuktiRow(rawOrder);
+          if (!mapped) continue;
+          upsertServerDataPackingRow({
+            nomorOrder: mapped.nomorOrder,
+            nomorResi: mapped.nomorResi,
+            product: mapped.productText,
+            ceklisProduk: mapped.productText ? '☐ Belum Dicek' : '',
+            preserveExistingLinkIfEmpty: true,
+          });
+          importedCount++;
+        }
+        serverPancakeConfig.syncedOrdersCount = importedCount;
+        serverPancakeConfig.lastSyncedAt = formatWibDateTimeShort(new Date());
+        serverPancakeConfig.lastError = null;
+        broadcastRealtimeSync('pancake_synced');
+      });
+
+      return res.json({
+        status: 'ok',
+        importedCount,
+        pancake: getPublicPancakeConfig(),
+        orders: serverDataPackingRows,
+      });
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? `Gagal sinkron order POS Pancake: ${err.message}`
+          : 'Gagal sinkron order POS Pancake.';
+      serverPancakeConfig.lastError = msg;
+      return res.status(502).json({ status: 'error', message: msg });
+    }
+  });
+
+  app.post('/api/pancake/lookup-order', async (req, res) => {
+    const auth = verifyRequestToken(req, false);
+    if (!auth.valid) {
+      return res.status(auth.status).json(auth.body);
+    }
+
+    const scannedCode = cleanColumnNumber(req.body?.scannedCode);
+    const nomorOrder = cleanColumnNumber(req.body?.nomorOrder);
+    const nomorResi = cleanColumnNumber(req.body?.nomorResi);
+    const candidates = [nomorOrder, nomorResi, scannedCode].filter(Boolean);
+    if (candidates.length === 0) {
+      return res.json({ status: 'ok', found: false, items: [], productText: '' });
+    }
+
+    // 1. Cek di cache Data Packing (Google Sheet / sinkronisasi sebelumnya) terlebih dahulu
+    const candidateLower = candidates.map((c) => c.replace(/^#/, '').toLowerCase());
+    const localMatched = serverDataPackingRows.find((r) => {
+      const rOrd = r.nomorOrder.trim().replace(/^#/, '').toLowerCase();
+      const rResi = r.nomorResi.trim().replace(/^#/, '').toLowerCase();
+      return (
+        Boolean(r.product && r.product.trim()) &&
+        candidateLower.some((c) => (rOrd && rOrd === c) || (rResi && rResi === c))
+      );
+    });
+
+    if (localMatched && localMatched.product) {
+      return res.json({
+        status: 'ok',
+        found: true,
+        source: 'sheet',
+        nomorOrder: localMatched.nomorOrder,
+        nomorResi: localMatched.nomorResi,
+        productText: localMatched.product,
+        ceklisProduk: localMatched.ceklisProduk || '',
+        items: parseProductListText(localMatched.product),
+      });
+    }
+
+    // 2. Jika POS Pancake terhubung, cari order langsung via search API POS Pancake
+    const effectiveKey =
+      activePancakeApiKey || String(process.env.PANCAKE_API_KEY || '').trim();
+    if (
+      !serverPancakeConfig.connected ||
+      !serverPancakeConfig.shopId ||
+      !effectiveKey
+    ) {
+      return res.json({ status: 'ok', found: false, items: [], productText: '' });
+    }
+
+    try {
+      const searchQuery = nomorResi || nomorOrder || scannedCode;
+      const lookupUrl = buildPancakeApiUrl(
+        `shops/${encodeURIComponent(serverPancakeConfig.shopId)}/orders`,
+        {
+          api_key: effectiveKey,
+          search: searchQuery,
+          page_size: 10,
+          page_number: 1,
+        }
+      );
+      const apiRes = await fetch(lookupUrl, {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+      });
+      if (!apiRes.ok) {
+        return res.json({ status: 'ok', found: false, items: [], productText: '' });
+      }
+      const apiJson = (await apiRes.json().catch(() => ({}))) as {
+        data?: unknown[];
+      };
+      const matched = matchPancakeOrderByCode(apiJson.data || [], candidates);
+      if (!matched || matched.items.length === 0) {
+        return res.json({ status: 'ok', found: false, items: [], productText: '' });
+      }
+
+      await withServerScriptLock(() => {
+        upsertServerDataPackingRow({
+          nomorOrder: matched.nomorOrder || nomorOrder,
+          nomorResi: matched.nomorResi || nomorResi,
+          scannedCode,
+          product: matched.productText,
+          ceklisProduk: '☐ Belum Dicek',
+          preserveExistingLinkIfEmpty: true,
+        });
+        broadcastRealtimeSync('pancake_lookup');
+      });
+
+      return res.json({
+        status: 'ok',
+        found: true,
+        source: 'pancake',
+        nomorOrder: matched.nomorOrder,
+        nomorResi: matched.nomorResi,
+        productText: matched.productText,
+        items: matched.items,
+      });
+    } catch {
+      return res.json({ status: 'ok', found: false, items: [], productText: '' });
+    }
   });
 
   /**
@@ -3497,6 +3988,8 @@ async function startServer() {
             jamPacking: normalizeServerTimeHHMM(r.jamPacking),
             linkVideo: String(r.linkVideo ?? '').trim(),
             perangkat: String(r.perangkat ?? '').trim(),
+            product: String(r.product ?? '').trim(),
+            ceklisProduk: String(r.ceklisProduk ?? '').trim(),
             sumber: detectOrderSource(nomorOrder, nomorResi),
           });
         }
@@ -3513,6 +4006,8 @@ async function startServer() {
             jamPacking: normalizeServerTimeHHMM(r.jamPacking),
             linkVideo: String(r.linkVideo ?? '').trim(),
             perangkat: String(r.perangkat ?? '').trim(),
+            product: String(r.product ?? '').trim(),
+            ceklisProduk: String(r.ceklisProduk ?? '').trim(),
             sumber: detectOrderSource(nomorOrder, nomorResi),
           });
         }
@@ -3528,7 +4023,7 @@ async function startServer() {
   });
 
   /**
-   * Simpan atau koreksi ("Tukar jenis") baris di "Data Packing" (7 Kolom):
+   * Simpan atau koreksi ("Tukar jenis") baris di "Data Packing" (9 Kolom):
    * Kolom yang tidak diketahui selalu dibiarkan KOSONG ("").
    */
   app.post('/api/data-packing/classify-unlisted', async (req, res) => {
@@ -3542,6 +4037,8 @@ async function startServer() {
       jamPacking,
       linkVideo,
       perangkat,
+      product,
+      ceklisProduk,
       swapColumns,
     } = req.body || {};
 
@@ -3555,6 +4052,8 @@ async function startServer() {
     const cleanJam = normalizeServerTimeHHMM(jamPacking);
     const cleanLink = String(linkVideo || '').trim();
     const cleanPerangkat = String(perangkat ?? '').trim();
+    const cleanProduct = String(product ?? '').trim();
+    const cleanChecklist = String(ceklisProduk ?? '').trim();
 
     if (!cleanOrder && !cleanResi) {
       return res.status(400).json({
@@ -3594,6 +4093,8 @@ async function startServer() {
           if (cleanJam) row.jamPacking = cleanJam;
           if (cleanLink) row.linkVideo = cleanLink;
           if (perangkat !== undefined) row.perangkat = cleanPerangkat;
+          if (cleanProduct) row.product = cleanProduct;
+          if (cleanChecklist) row.ceklisProduk = cleanChecklist;
           row.sumber = detectOrderSource(row.nomorOrder, row.nomorResi);
           matched = true;
         }
@@ -3608,6 +4109,8 @@ async function startServer() {
           jamPacking: cleanJam,
           linkVideo: cleanLink,
           perangkat: cleanPerangkat,
+          product: cleanProduct,
+          ceklisProduk: cleanChecklist,
           sumber: detectOrderSource(cleanOrder, cleanResi),
         });
       }
@@ -3630,6 +4133,8 @@ async function startServer() {
           linkVideo: cleanLink,
           driveFileUrl: cleanLink,
           perangkat: cleanPerangkat,
+          product: cleanProduct,
+          ceklisProduk: cleanChecklist,
           swapColumns: Boolean(swapColumns),
           awaitingTypeSelection: false,
         };
@@ -3883,6 +4388,8 @@ async function startServer() {
       perangkat,
       durasiDetik,
       fileName: requestedFileName,
+      dateFolder: requestedDateFolder,
+      orderFolderName: requestedOrderFolderName,
       mimeType,
       videoBase64,
       uploadId,
@@ -4015,20 +4522,33 @@ async function startServer() {
             : buildPickupVideoFileName(
                 safeStartedDate,
                 cleanOrder || cleanResi || cleanScan,
-                mimeType || 'video/webm'
+                mimeType || 'video/webm',
+                auth.session.nama
               );
+        const resolvedDateFolder =
+          typeof requestedDateFolder === 'string' && requestedDateFolder.trim()
+            ? requestedDateFolder.trim()
+            : getWibDateTimeParts(safeStartedDate).dateFolderDDMMYYYY;
+        const resolvedOrderFolderName =
+          typeof requestedOrderFolderName === 'string' && requestedOrderFolderName.trim()
+            ? requestedOrderFolderName.trim()
+            : buildDriveOrderFolderName(cleanOrder, cleanResi || cleanScan);
 
-        const pickupRecord: ServerPickupRecord = buildInstantPickupRecord({
-          id: recordId,
-          nomorOrder: cleanOrder,
-          nomorResi: cleanResi,
-          namaPetugas: auth.session.nama,
-          perangkat: String(perangkat ?? '').trim() || '-',
-          nowDate: new Date(),
-          durasiDetik: Math.max(1, Number(durasiDetik) || 1),
-          fileName: resolvedFileName,
-          videoUrl: savedVideoPath ? `/api/pickups/video/${recordId}` : '',
-        });
+        const pickupRecord: ServerPickupRecord = {
+          ...buildInstantPickupRecord({
+            id: recordId,
+            nomorOrder: cleanOrder,
+            nomorResi: cleanResi,
+            namaPetugas: auth.session.nama,
+            perangkat: String(perangkat ?? '').trim() || '-',
+            nowDate: new Date(),
+            durasiDetik: Math.max(1, Number(durasiDetik) || 1),
+            fileName: resolvedFileName,
+            videoUrl: savedVideoPath ? `/api/pickups/video/${recordId}` : '',
+          }),
+          dateFolder: resolvedDateFolder,
+          orderFolderName: resolvedOrderFolderName,
+        };
 
         const effectiveScriptUrl = getServerGasScriptUrl(req.body?.scriptUrl);
         if (effectiveScriptUrl) {
@@ -4052,10 +4572,13 @@ async function startServer() {
                   nomorResi: pickupRecord.nomorResi,
                   jenisPickup: 'Instant',
                   namaPetugas: pickupRecord.namaPetugas,
+                  waktuPickup: pickupRecord.waktuPickup,
                   tanggalPickup: pickupRecord.tanggalPickup,
                   jamPickup: pickupRecord.jamPickup,
                   perangkat: pickupRecord.perangkat,
                   fileName: resolvedFileName,
+                  dateFolder: resolvedDateFolder,
+                  orderFolderName: resolvedOrderFolderName,
                   mimeType: mimeType || 'video/webm',
                   videoBase64: pickupVideoBase64,
                 },
@@ -4240,11 +4763,16 @@ async function startServer() {
             typeof rawPhoto.fileName === 'string' && rawPhoto.fileName.trim()
               ? rawPhoto.fileName.trim()
               : buildReturPhotoFileName(now, cleanOrder || cleanResi || cleanScan, i + 1);
+          const photoStage =
+            rawPhoto.stage === 'before' || rawPhoto.stage === 'after'
+              ? rawPhoto.stage
+              : undefined;
           savedPhotos.push({
             id: photoId,
             fileName: displayFileName,
             url: `/api/returs/media/${safeDiskFile}`,
             capturedAt: `${tanggalRetur} ${jamRetur}`,
+            ...(photoStage ? { stage: photoStage } : {}),
           });
           gasPhotosPayload.push({
             fileName: displayFileName,
@@ -4252,6 +4780,10 @@ async function startServer() {
             base64: parsedImg.base64Data,
           });
         } else if (typeof rawPhoto.url === 'string' && rawPhoto.url.trim()) {
+          const photoStage =
+            rawPhoto.stage === 'before' || rawPhoto.stage === 'after'
+              ? rawPhoto.stage
+              : undefined;
           savedPhotos.push({
             id: photoId,
             fileName:
@@ -4263,6 +4795,7 @@ async function startServer() {
               typeof rawPhoto.capturedAt === 'string' && rawPhoto.capturedAt.trim()
                 ? rawPhoto.capturedAt.trim()
                 : `${tanggalRetur} ${jamRetur}`,
+            ...(photoStage ? { stage: photoStage } : {}),
           });
         }
       }
@@ -4334,6 +4867,7 @@ async function startServer() {
                 namaPetugas: auth.session.nama,
                 tanggalRetur,
                 jamRetur,
+                dateFolder: getWibDateTimeParts(now).dateFolderDDMMYYYY,
                 perangkat: String(perangkat || '').trim() || '-',
                 photos: gasPhotosPayload,
                 videoBase64: returVideoBase64,
@@ -5079,7 +5613,15 @@ async function startServer() {
       try {
         return await withServerScriptLock(async () => {
           const simulatedFileId = `drive_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-          const folderPath = metadata?.driveFolderPath || 'Rekaman_Packing_ECommerce';
+          const fallbackDateFolder = getWibDateTimeParts(new Date()).dateFolderDDMMYYYY;
+          const folderPath =
+            metadata?.driveFolderPath ||
+            buildDriveFolderPath(
+              'Rekaman_Packing_ECommerce',
+              metadata?.dateFolder || fallbackDateFolder,
+              metadata?.nomorOrder || '',
+              metadata?.nomorResi || metadata?.scannedCode || ''
+            );
           const fileUrl = `https://drive.google.com/file/d/${simulatedFileId}/view?usp=drivesdk`;
 
           if (metadata?.awaitingTypeSelection) {
@@ -5107,6 +5649,8 @@ async function startServer() {
             jamPacking: metadata?.jamPackingStarted || metadata?.jamMulai,
             linkVideo: fileUrl,
             perangkat: metadata?.perangkat,
+            product: metadata?.product,
+            ceklisProduk: metadata?.ceklisProduk,
             isManualInput: Boolean(metadata?.isManualInput),
           });
 
@@ -5129,7 +5673,7 @@ async function startServer() {
             appendedNewRow,
             previousVideoUrl,
             logKejadian: serverLogKejadian,
-            message: 'Tersimpan di Drive & Tab Data Packing (7 Kolom)',
+            message: 'Tersimpan di Drive & Tab Data Packing (9 Kolom)',
           });
         });
       } finally {
@@ -5157,6 +5701,23 @@ async function startServer() {
         normalizedMeta.nomorResi = metaScanClean;
       }
     }
+    if (!normalizedMeta.dateFolder) {
+      normalizedMeta.dateFolder = getWibDateTimeParts(new Date()).dateFolderDDMMYYYY;
+    }
+    if (!normalizedMeta.orderFolderName) {
+      normalizedMeta.orderFolderName = buildDriveOrderFolderName(
+        String(normalizedMeta.nomorOrder || ''),
+        String(normalizedMeta.nomorResi || normalizedMeta.scannedCode || '')
+      );
+    }
+    if (!normalizedMeta.driveFolderPath) {
+      normalizedMeta.driveFolderPath = buildDriveFolderPath(
+        'Rekaman_Packing_ECommerce',
+        String(normalizedMeta.dateFolder),
+        String(normalizedMeta.nomorOrder || ''),
+        String(normalizedMeta.nomorResi || normalizedMeta.scannedCode || '')
+      );
+    }
 
     const syncUploadedRowToServerCache = async (finalFileUrl: string) => {
       if (normalizedMeta.awaitingTypeSelection) return;
@@ -5170,6 +5731,8 @@ async function startServer() {
           jamPacking: normalizedMeta.jamPackingStarted || normalizedMeta.jamMulai,
           linkVideo: finalFileUrl,
           perangkat: normalizedMeta.perangkat,
+          product: normalizedMeta.product,
+          ceklisProduk: normalizedMeta.ceklisProduk,
           isManualInput: Boolean(normalizedMeta.isManualInput),
         });
         broadcastRealtimeSync('recording_uploaded');

@@ -88,6 +88,9 @@ import {
   type PackingItemSpec,
   type PackingVerificationResult,
   formatSingleLabelItem,
+  formatLabelItemsCompact,
+  parseProductListText,
+  formatProductChecklistStatus,
   getMatchedLabelItemIndices,
   buildMismatchSignature,
 } from '../utils/packingVerification';
@@ -110,13 +113,19 @@ interface ScannerRecorderViewProps {
     startedAtDate: Date,
     startedDeviceName: string
   ) => void;
+  onProductVerificationSync?: (
+    matchedOrder: MatchedOrder,
+    productText: string,
+    ceklisProduk: string
+  ) => void;
   onRecordingFinished: (
     matchedOrder: MatchedOrder,
     durationSeconds: number,
     videoBlob: Blob | null,
     mimeType: string,
     startedAtDate: Date,
-    startedDeviceName: string
+    startedDeviceName: string,
+    productSummary?: { product: string; ceklisProduk: string }
   ) => Promise<void>;
   onRecordingCancelled: (
     matchedOrder: MatchedOrder,
@@ -147,6 +156,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
   onRefreshOrderRows,
   recordings,
   onRecordingStarted,
+  onProductVerificationSync,
   onRecordingFinished,
   onRecordingCancelled,
   onUpdateManualRecord,
@@ -251,6 +261,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
   const [verifiedProductIndices, setVerifiedProductIndices] = useState<number[]>(
     []
   );
+  const verifiedProductIndicesRef = useRef<number[]>([]);
   const qcResultRef = useRef<PackingVerificationResult | null>(null);
   const [qcMismatchBannerDismissed, setQcMismatchBannerDismissed] =
     useState(false);
@@ -265,6 +276,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
   const lastAlertSignatureRef = useRef<string>('');
   const hasPlayedMatchChimeRef = useRef<boolean>(false);
   const labelRetryTimersRef = useRef<number[]>([]);
+  const lastSyncedProductSigRef = useRef<string>('');
 
   useEffect(() => {
     qcModalOpenRef.current = qcModalOpen;
@@ -274,6 +286,10 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
     qcLabelItemsRef.current = qcLabelItems;
     setVerifiedProductIndices([]);
   }, [qcLabelItems]);
+
+  useEffect(() => {
+    verifiedProductIndicesRef.current = verifiedProductIndices;
+  }, [verifiedProductIndices]);
 
   useEffect(() => {
     qcResultRef.current = qcResult;
@@ -655,6 +671,12 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
 
       // Ambil status terbaru dari activeOrderRef (termasuk jika packer sudah memilih/menukar jenis nomor saat merekam)
       const latestActiveOrder = activeOrderRef.current || currentOrder;
+      const finalProductText = formatLabelItemsCompact(qcLabelItemsRef.current);
+      const finalCeklisProduk = formatProductChecklistStatus(
+        qcLabelItemsRef.current,
+        verifiedProductIndicesRef.current,
+        qcResultRef.current
+      );
       labelRetryTimersRef.current.forEach((id) => window.clearTimeout(id));
       labelRetryTimersRef.current = [];
       setActiveOrder(null);
@@ -681,7 +703,11 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
           finalBlob,
           finalMime,
           startedDate,
-          startedDeviceName
+          startedDeviceName,
+          {
+            product: finalProductText,
+            ceklisProduk: finalCeklisProduk,
+          }
         );
       }
     },
@@ -1018,9 +1044,35 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
     handleCheckItemsFromLiveCamera,
   ]);
 
+  // Sinkronisasi realtime kolom Product & Ceklis Produk ke Data Packing & Google Sheet saat item atau ceklis berubah
+  useEffect(() => {
+    if (!isRecording || !activeOrder || !onProductVerificationSync) return;
+    if (qcLabelItems.length === 0 && !qcResult) return;
+
+    const productText = formatLabelItemsCompact(qcLabelItems);
+    const ceklisProduk = formatProductChecklistStatus(
+      qcLabelItems,
+      verifiedProductIndices,
+      qcResult
+    );
+    const sig = `${activeOrder.nomorOrder || ''}|${activeOrder.nomorResi || ''}|${productText}|${ceklisProduk}`;
+    if (sig === lastSyncedProductSigRef.current) return;
+    lastSyncedProductSigRef.current = sig;
+
+    onProductVerificationSync(activeOrder, productText, ceklisProduk);
+  }, [
+    isRecording,
+    activeOrder,
+    qcLabelItems,
+    verifiedProductIndices,
+    qcResult,
+    onProductVerificationSync,
+  ]);
+
   /**
    * Mulai perekaman kamera sebenarnya untuk MatchedOrder
-   * Rekaman langsung dimulai tanpa dialog, sekaligus membaca produk di label secara otomatis.
+   * Rekaman langsung dimulai tanpa dialog, sekaligus memuat/membaca produk dari Data Packing,
+   * POS Pancake, atau label pengiriman secara otomatis.
    */
   const beginRecordingForOrder = useCallback(
     async (matched: MatchedOrder) => {
@@ -1031,9 +1083,12 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
       setShowCancelConfirmDialog(false);
       setShowMismatchStopConfirm(false);
       // Reset hasil verifikasi QC untuk paket baru
+      qcLabelItemsRef.current = [];
       setQcLabelItems([]);
       setQcResult(null);
       setVerifiedProductIndices([]);
+      verifiedProductIndicesRef.current = [];
+      lastSyncedProductSigRef.current = '';
       setQcMismatchBannerDismissed(false);
       setQcLiveStatusNote(null);
       lastAlertSignatureRef.current = '';
@@ -1058,41 +1113,139 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
       playSoundFeedback('start', isSoundActive);
       triggerFlash('green');
 
-      // Otomatis baca detail produk, warna & pcs dari label pengiriman segera setelah scan barcode
+      // 1. Cek langsung daftar produk yang sudah ada di Data Packing (Sheet / sinkronisasi POS Pancake)
+      const normCandidates = [
+        matched.nomorOrder,
+        matched.nomorResi,
+        matched.scannedCode,
+      ]
+        .map((c) => String(c || '').trim().replace(/^#/, '').toLowerCase())
+        .filter(Boolean);
+      const matchedSheetRow = orderRows.find((r) => {
+        if (!r.product || !r.product.trim()) return false;
+        const rOrd = String(r.nomorOrder || '').trim().replace(/^#/, '').toLowerCase();
+        const rResi = String(r.nomorResi || '').trim().replace(/^#/, '').toLowerCase();
+        return normCandidates.some(
+          (c) => (rOrd && rOrd === c) || (rResi && rResi === c)
+        );
+      });
+      const parsedFromSheet = matchedSheetRow?.product
+        ? parseProductListText(matchedSheetRow.product)
+        : [];
+      if (parsedFromSheet.length > 0) {
+        qcLabelItemsRef.current = parsedFromSheet;
+        setQcLabelItems(parsedFromSheet);
+        setQcLiveStatusNote('Memantau kesesuaian barang...');
+      }
+
+      // 2. Cari order via backend (cache server / API POS Pancake) & fallback ke OCR label pengiriman
       const capturedAtScan = initialScanFrameRef.current;
       initialScanFrameRef.current = null;
       if (sessionToken) {
-        const scheduleRetries = () => {
-          const t1 = window.setTimeout(() => {
-            if (isRecordingRef.current && qcLabelItemsRef.current.length === 0) {
-              void handleReadLabelFromLiveCamera(true);
-            }
-          }, 2200);
-          const t2 = window.setTimeout(() => {
-            if (isRecordingRef.current && qcLabelItemsRef.current.length === 0) {
-              void handleReadLabelFromLiveCamera(true);
-            }
-          }, 4800);
-          labelRetryTimersRef.current = [t1, t2];
-        };
+        const startCameraLabelFallback = () => {
+          if (qcLabelItemsRef.current.length > 0 || !isRecordingRef.current) {
+            return;
+          }
+          const scheduleRetries = () => {
+            const t1 = window.setTimeout(() => {
+              if (isRecordingRef.current && qcLabelItemsRef.current.length === 0) {
+                void handleReadLabelFromLiveCamera(true);
+              }
+            }, 2200);
+            const t2 = window.setTimeout(() => {
+              if (isRecordingRef.current && qcLabelItemsRef.current.length === 0) {
+                void handleReadLabelFromLiveCamera(true);
+              }
+            }, 4800);
+            labelRetryTimersRef.current = [t1, t2];
+          };
 
-        if (capturedAtScan) {
-          void handleReadLabelFromLiveCamera(true, capturedAtScan).then((ok) => {
-            if (!ok && isRecordingRef.current && qcLabelItemsRef.current.length === 0) {
-              scheduleRetries();
-            }
-          });
-        } else {
-          const t0 = window.setTimeout(() => {
-            if (isRecordingRef.current && qcLabelItemsRef.current.length === 0) {
-              void handleReadLabelFromLiveCamera(true).then((ok) => {
-                if (!ok && isRecordingRef.current && qcLabelItemsRef.current.length === 0) {
+          if (capturedAtScan) {
+            void handleReadLabelFromLiveCamera(true, capturedAtScan).then(
+              (ok) => {
+                if (
+                  !ok &&
+                  isRecordingRef.current &&
+                  qcLabelItemsRef.current.length === 0
+                ) {
                   scheduleRetries();
                 }
-              });
-            }
-          }, 450);
-          labelRetryTimersRef.current = [t0];
+              }
+            );
+          } else {
+            const t0 = window.setTimeout(() => {
+              if (
+                isRecordingRef.current &&
+                qcLabelItemsRef.current.length === 0
+              ) {
+                void handleReadLabelFromLiveCamera(true).then((ok) => {
+                  if (
+                    !ok &&
+                    isRecordingRef.current &&
+                    qcLabelItemsRef.current.length === 0
+                  ) {
+                    scheduleRetries();
+                  }
+                });
+              }
+            }, 450);
+            labelRetryTimersRef.current = [t0];
+          }
+        };
+
+        if (parsedFromSheet.length === 0) {
+          fetch('/api/pancake/lookup-order', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${sessionToken}`,
+            },
+            body: JSON.stringify({
+              scannedCode: matched.scannedCode,
+              nomorOrder: matched.nomorOrder,
+              nomorResi: matched.nomorResi,
+            }),
+          })
+            .then((r) => (r.ok ? r.json() : null))
+            .then((data) => {
+              if (!isRecordingRef.current) return;
+              if (
+                data &&
+                data.found &&
+                Array.isArray(data.items) &&
+                data.items.length > 0
+              ) {
+                clearLabelRetryTimers();
+                const items = data.items as PackingItemSpec[];
+                qcLabelItemsRef.current = items;
+                setQcLabelItems(items);
+                setQcLiveStatusNote(
+                  data.source === 'pancake'
+                    ? 'Produk dimuat dari POS Pancake. Memantau barang...'
+                    : 'Memantau kesesuaian barang...'
+                );
+                // Lengkapi nomor order / resi jika POS Pancake mengembalikannya
+                const curr = activeOrderRef.current;
+                if (
+                  curr &&
+                  ((data.nomorOrder && !curr.nomorOrder) ||
+                    (data.nomorResi && !curr.nomorResi))
+                ) {
+                  const enriched: MatchedOrder = {
+                    ...curr,
+                    nomorOrder: curr.nomorOrder || data.nomorOrder || '',
+                    nomorResi: curr.nomorResi || data.nomorResi || '',
+                  };
+                  activeOrderRef.current = enriched;
+                  setActiveOrder(enriched);
+                }
+              } else {
+                startCameraLabelFallback();
+              }
+            })
+            .catch(() => {
+              startCameraLabelFallback();
+            });
         }
       }
 
@@ -1176,6 +1329,7 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
       clearDuplicateScanBanner,
       clearLabelRetryTimers,
       sessionToken,
+      orderRows,
       handleReadLabelFromLiveCamera,
     ]
   );
@@ -2504,102 +2658,122 @@ export const ScannerRecorderView: React.FC<ScannerRecorderViewProps> = ({
                     })()}
 
                     {/* Daftar Product dengan Tanda Centang Bulat per Item */}
-                    <div className="pt-1.5 border-t border-white/20">
+                    <div
+                      data-testid="active-label-product-row"
+                      className="pt-1.5 border-t border-white/20 space-y-1 drop-shadow-[0_1px_1.5px_rgba(0,0,0,0.55)]"
+                    >
                       <button
                         type="button"
-                        data-testid="active-label-product-row"
+                        data-testid="open-qc-modal-btn"
                         onClick={() => setQcModalOpen(true)}
-                        className="w-full text-left group cursor-pointer space-y-1 drop-shadow-[0_1px_1.5px_rgba(0,0,0,0.55)]"
+                        className="w-full flex items-center justify-between gap-2 text-[11px] text-left cursor-pointer group"
                       >
-                        <div className="flex items-center justify-between gap-2 text-[11px]">
-                          <span className="text-white/80 font-medium shrink-0">
-                            Product
-                          </span>
-                          {qcLabelItems.length > 0 ? (
-                            <span
-                              data-testid="active-label-qc-status"
-                              className={`text-[10px] font-medium inline-flex items-center gap-1 truncate ${
-                                qcResult?.status === 'mismatch'
-                                  ? 'text-red-300'
-                                  : qcResult?.status === 'match'
+                        <span className="text-white/80 font-medium shrink-0 group-hover:text-orange-200">
+                          Product
+                        </span>
+                        {qcLabelItems.length > 0 ? (
+                          <span
+                            data-testid="active-label-qc-status"
+                            className={`text-[10px] font-medium inline-flex items-center gap-1 truncate ${
+                              qcResult?.status === 'mismatch'
+                                ? 'text-red-300'
+                                : qcResult?.status === 'match' ||
+                                    (qcLabelItems.length > 0 &&
+                                      verifiedProductIndexSet.size >=
+                                        qcLabelItems.length)
                                   ? 'text-emerald-300'
                                   : 'text-white/75'
-                              }`}
-                            >
-                              {qcResult?.status === 'mismatch' ? (
-                                <>
-                                  <AlertTriangle className="w-3 h-3 shrink-0" />
-                                  <span>Tidak sesuai</span>
-                                </>
-                              ) : qcResult?.status === 'match' ? (
-                                <>
-                                  <CheckCircle2 className="w-3 h-3 shrink-0" />
-                                  <span>Sesuai</span>
-                                </>
-                              ) : isCheckingItemsLive ? (
-                                <>
-                                  <Loader2 className="w-3 h-3 animate-spin shrink-0 text-orange-300" />
-                                  <span>Mencocokkan...</span>
-                                </>
-                              ) : (
-                                <span>Memantau...</span>
-                              )}
-                            </span>
-                          ) : isReadingLabelLive ? (
-                            <span
-                              data-testid="active-label-reading-indicator"
-                              className="inline-flex items-center gap-1 text-white/85 font-medium"
-                            >
-                              <Loader2 className="w-3 h-3 animate-spin text-orange-300 shrink-0" />
-                              <span>Membaca produk...</span>
-                            </span>
-                          ) : (
-                            <span
-                              data-testid="active-label-product-empty"
-                              className="text-white/75 truncate"
-                            >
-                              {qcLiveStatusNote || 'Belum terbaca'}
-                            </span>
-                          )}
-                        </div>
-
-                        {qcLabelItems.length > 0 && (
-                          <div
-                            data-testid="active-label-product-text"
-                            className="space-y-1 pt-0.5"
+                            }`}
                           >
-                            {qcLabelItems.map((item, idx) => {
-                              const isChecked = verifiedProductIndexSet.has(idx);
-                              return (
-                                <div
-                                  key={`rec-prod-${idx}-${item.productName}`}
-                                  data-testid="active-product-item-row"
-                                  data-checked={isChecked ? 'true' : 'false'}
-                                  className="flex items-center gap-1.5 text-xs"
-                                >
-                                  <span
-                                    aria-label={
-                                      isChecked
-                                        ? 'Sudah sesuai'
-                                        : 'Menunggu scan barang'
-                                    }
-                                    className={`w-4 h-4 rounded-full inline-flex items-center justify-center shrink-0 transition-colors ${
-                                      isChecked
-                                        ? 'bg-emerald-500 text-white shadow-xs'
-                                        : 'border border-white/55 bg-white/10 text-transparent'
-                                    }`}
-                                  >
-                                    <Check className="w-2.5 h-2.5 stroke-[3]" />
-                                  </span>
-                                  <span className="font-medium text-white leading-snug truncate group-hover:text-orange-200 transition-colors">
-                                    {formatSingleLabelItem(item)}
-                                  </span>
-                                </div>
-                              );
-                            })}
-                          </div>
+                            {qcResult?.status === 'mismatch' ? (
+                              <>
+                                <AlertTriangle className="w-3 h-3 shrink-0" />
+                                <span>Tidak sesuai</span>
+                              </>
+                            ) : qcResult?.status === 'match' ||
+                              (qcLabelItems.length > 0 &&
+                                verifiedProductIndexSet.size >=
+                                  qcLabelItems.length) ? (
+                              <>
+                                <CheckCircle2 className="w-3 h-3 shrink-0" />
+                                <span>Sesuai</span>
+                              </>
+                            ) : isCheckingItemsLive ? (
+                              <>
+                                <Loader2 className="w-3 h-3 animate-spin shrink-0 text-orange-300" />
+                                <span>Mencocokkan...</span>
+                              </>
+                            ) : (
+                              <span>Memantau...</span>
+                            )}
+                          </span>
+                        ) : isReadingLabelLive ? (
+                          <span
+                            data-testid="active-label-reading-indicator"
+                            className="inline-flex items-center gap-1 text-white/85 font-medium"
+                          >
+                            <Loader2 className="w-3 h-3 animate-spin text-orange-300 shrink-0" />
+                            <span>Membaca produk...</span>
+                          </span>
+                        ) : (
+                          <span
+                            data-testid="active-label-product-empty"
+                            className="text-white/75 truncate"
+                          >
+                            {qcLiveStatusNote || 'Belum terbaca'}
+                          </span>
                         )}
                       </button>
+
+                      {qcLabelItems.length > 0 && (
+                        <div
+                          data-testid="active-label-product-text"
+                          className="space-y-1 pt-0.5"
+                        >
+                          {qcLabelItems.map((item, idx) => {
+                            const isChecked = verifiedProductIndexSet.has(idx);
+                            return (
+                              <div
+                                key={`rec-prod-${idx}-${item.productName}`}
+                                data-testid="active-product-item-row"
+                                data-checked={isChecked ? 'true' : 'false'}
+                                className="flex items-center gap-1.5 text-xs"
+                              >
+                                <button
+                                  type="button"
+                                  data-testid={`toggle-product-check-${idx}`}
+                                  aria-label={
+                                    isChecked
+                                      ? `Batal ceklis ${item.productName}`
+                                      : `Tandai ${item.productName} sesuai`
+                                  }
+                                  onClick={() => {
+                                    setVerifiedProductIndices((prev) =>
+                                      prev.includes(idx)
+                                        ? prev.filter((i) => i !== idx)
+                                        : [...prev, idx]
+                                    );
+                                  }}
+                                  className={`w-5 h-5 rounded-full inline-flex items-center justify-center shrink-0 transition-colors cursor-pointer ${
+                                    isChecked
+                                      ? 'bg-emerald-500 text-white shadow-xs'
+                                      : 'border border-white/60 bg-white/15 hover:bg-white/25 text-transparent'
+                                  }`}
+                                >
+                                  <Check className="w-3 h-3 stroke-[3]" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setQcModalOpen(true)}
+                                  className="min-w-0 text-left font-medium text-white leading-snug truncate hover:text-orange-200 transition-colors cursor-pointer"
+                                >
+                                  {formatSingleLabelItem(item)}
+                                </button>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
                     </div>
                   </div>
 

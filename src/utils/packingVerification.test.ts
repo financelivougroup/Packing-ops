@@ -10,6 +10,8 @@ import {
   formatLabelItemsCompact,
   getMatchedLabelItemIndices,
   buildMismatchSignature,
+  parseProductListText,
+  formatProductChecklistStatus,
 } from './packingVerification';
 
 test('normalizeColorName maps Indonesian and English color synonyms consistently', () => {
@@ -181,3 +183,26 @@ test('getMatchedLabelItemIndices tracks per-product checkmarks for partial, dupl
   assert.deepEqual(getMatchedLabelItemIndices(twoProducts, null), []);
 });
 
+test('parseProductListText & formatProductChecklistStatus parse and summarize product rows cleanly', () => {
+  const parsed = parseProductListText('Kaos Polos (Hitam) ×2, 1x Celana Chino (Abu); Topi Polos');
+  assert.equal(parsed.length, 3);
+  assert.deepEqual(parsed[0], { productName: 'Kaos Polos', color: 'Hitam', qty: 2 });
+  assert.deepEqual(parsed[1], { productName: 'Celana Chino', color: 'Abu', qty: 1 });
+  assert.deepEqual(parsed[2], { productName: 'Topi Polos', color: '', qty: 1 });
+
+  assert.equal(formatProductChecklistStatus(parsed, []), '☐ Belum Dicek');
+  assert.equal(formatProductChecklistStatus(parsed, [0, 1]), '✓ 2/3');
+  assert.equal(formatProductChecklistStatus(parsed, [0, 1, 2]), '✓ Sesuai');
+  assert.equal(
+    formatProductChecklistStatus(parsed, [], {
+      status: 'mismatch',
+      summary: 'Beda warna',
+      labelItems: parsed,
+      detectedItems: [],
+      mismatches: [],
+      checkedAtIso: '2026-12-17T00:00:00Z',
+    }),
+    '✗ Tidak Sesuai'
+  );
+  assert.equal(formatProductChecklistStatus([], []), '');
+});

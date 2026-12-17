@@ -23,16 +23,18 @@ export const GOOGLE_APPS_SCRIPT_CODE = `/**
  * Sistem Rekam Video Bukti Packing E-Commerce Berbasis Scan Barcode
  * ============================================================================
  * [PENANDA PERUBAHAN UTAMA]:
- * 1. Tab Google Sheet (5 Tab):
- *    - "Data Packing" (5 Kolom: Nomor Order, Nomor Resi, Nama Packer, Tanggal Packing, Link Video)
- *    - "Daftar Packer" (7 Kolom)
+ * 1. Tab Google Sheet (8 Tab):
+ *    - "Data Packing" (7 Kolom: Nomor Order, Nomor Resi, Nama Packer, Tanggal Packing, Jam Packing, Link Video, Perangkat)
+ *    - "Data Pickup" (9 Kolom: Nomor Order, Nomor Resi, Jenis Pickup, Waktu Pickup, Tanggal Pickup, Jam Pickup, Nama Petugas, Perangkat, Link Bukti Pickup)
+ *    - "Data Retur" (11 Kolom: Nomor Order, Nomor Resi, Kondisi, Catatan, Jumlah Foto, Link Foto, Link Video, Nama Petugas, Tanggal Retur, Jam Retur, Perangkat)
+ *    - "Daftar Packer" (8 Kolom)
  *    - "Log Login" (5 Kolom)
  *    - "Log Kejadian" (6 Kolom)
  *    - "Pola Nomor" (6 Kolom: Jenis, Nama Pola, Awalan, Panjang, Format, Aktif)
- * 2. Aksi getPolaNomor: membaca daftar pola aktif/nonaktif dari tab "Pola Nomor"
- *    berdasarkan nama header (dimuat otomatis saat login, saat halaman Data Packing
- *    dibuka, dan tiap 5 menit di latar belakang).
- * 3. Penulisan Data Packing: kolom yang tidak diketahui dibiarkan KOSONG ("") dan
+ *    - "Daftar Perangkat" (3 Kolom)
+ * 2. Struktur Folder Google Drive:
+ *    - Root/DD-MM-YYYY/No. Order #xxxx/[No_Order]_PACKING_[PIC] & [No_Order]_PICKUP_[PIC]
+ * 3. Penulisan Data Packing & Pickup: kolom yang tidak diketahui dibiarkan KOSONG ("") dan
  *    Kolom A & B selalu diformat sebagai teks biasa (@) agar angka diawali 0 atau
  *    15+ digit tersimpan utuh.
  * ============================================================================
@@ -184,7 +186,7 @@ function doPost(e) {
       const folder = getOrCreateRootFolder();
       return jsonResponse({
         status: "ok",
-        message: "Koneksi Google Sheet (Data Packing 7 Kolom dengan Jam Packing, Daftar Perangkat, Daftar Packer, Pola Nomor) & Google Drive berhasil!",
+        message: "Koneksi Google Sheet (Data Packing, Data Pickup, Data Retur, Daftar Perangkat, Daftar Packer, Pola Nomor) & Google Drive berhasil!",
         folderName: folder.getName(),
         spreadsheetName: ss.getName()
       });
@@ -332,10 +334,10 @@ function doPost(e) {
       const mimeInit = String(payload.mimeType || "video/mp4").split(";")[0].trim() || "video/mp4";
       const totalBytesInit = Number(payload.totalBytes || 0);
       const rootFolderInit = getOrCreateRootFolder();
-      const dateFolderNameInit = metaInit.dateFolder || metaInit.tanggal || Utilities.formatDate(new Date(), "Asia/Jakarta", "yyyy-MM-dd");
+      const dateFolderNameInit = normalizeDateFolderDDMMYYYYInGas(metaInit.dateFolder || "");
       const dateFolderInit = getOrCreateSubFolder(rootFolderInit, dateFolderNameInit);
-      const packerFolderNameInit = sanitizeFolderName(String(metaInit.namaPacker || "Packer_Umum"));
-      const packerFolderInit = getOrCreateSubFolder(dateFolderInit, packerFolderNameInit);
+      const orderFolderNameInit = sanitizeFolderName(String(metaInit.orderFolderName || buildDriveOrderFolderNameInGas(metaInit.nomorOrder, metaInit.nomorResi || metaInit.scannedCode)));
+      const orderFolderInit = getOrCreateSubFolder(dateFolderInit, orderFolderNameInit);
 
       const driveInitResp = UrlFetchApp.fetch("https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable", {
         method: "post",
@@ -346,9 +348,9 @@ function doPost(e) {
           "X-Upload-Content-Length": String(totalBytesInit > 0 ? totalBytesInit : 0)
         },
         payload: JSON.stringify({
-          name: metaInit.fileName || "rekaman.mp4",
+          name: metaInit.fileName || (sanitizeOrderCodeForFileInGas(metaInit.nomorOrder || metaInit.nomorResi || metaInit.scannedCode, "TANPA-ORDER") + "_PACKING_" + sanitizePicForFileInGas(metaInit.namaPacker, "Packer") + ".mp4"),
           mimeType: mimeInit,
-          parents: [packerFolderInit.getId()]
+          parents: [orderFolderInit.getId()]
         }),
         muteHttpExceptions: true
       });
@@ -365,7 +367,7 @@ function doPost(e) {
       return jsonResponse({
         status: "ok",
         uploadUrl: uploadUrl,
-        folderPath: rootFolderInit.getName() + "/" + dateFolderNameInit + "/" + packerFolderNameInit
+        folderPath: "/" + rootFolderInit.getName() + "/" + dateFolderNameInit + "/" + orderFolderNameInit + "/"
       });
     }
 
@@ -400,12 +402,12 @@ function doPost(e) {
     }
     // [AKHIR BAGIAN YANG DIGANTI DI Google Apps Script: Dukungan Upload Resumable Google Drive]
 
-    if (action === "recordScanStarted") {
-      const scanMeta = payload.scanMetadata || {};
+    if (action === "recordScanStarted" || action === "updateDataPackingProduct") {
+      const scanMeta = payload.scanMetadata || payload.metadata || {};
       const scanWrite = writeToDataPackingSheet(ss, scanMeta, "");
       return jsonResponse({
         status: "ok",
-        action: "recordScanStarted",
+        action: action,
         updatedOrderRows: scanWrite.updatedRows,
         appendedNewRow: scanWrite.appendedNewRow
       });
@@ -448,19 +450,20 @@ function doPost(e) {
     let fileId = "";
 
     const rootFolder = getOrCreateRootFolder();
-    const dateFolderName = meta.dateFolder || meta.tanggal || Utilities.formatDate(new Date(), "Asia/Jakarta", "yyyy-MM-dd");
+    const dateFolderName = normalizeDateFolderDDMMYYYYInGas(meta.dateFolder || "");
     const dateFolder = getOrCreateSubFolder(rootFolder, dateFolderName);
-    const packerFolderName = sanitizeFolderName(String(meta.namaPacker || "Packer_Umum"));
-    const packerFolder = getOrCreateSubFolder(dateFolder, packerFolderName);
+    const orderFolderName = sanitizeFolderName(String(meta.orderFolderName || buildDriveOrderFolderNameInGas(meta.nomorOrder, meta.nomorResi || meta.scannedCode)));
+    const orderFolder = getOrCreateSubFolder(dateFolder, orderFolderName);
 
     if (base64Video && base64Video.length > 0) {
       const decodedBytes = Utilities.base64Decode(base64Video);
-      const blob = Utilities.newBlob(decodedBytes, mimeType, meta.fileName || "rekaman.mp4");
-      const driveFile = packerFolder.createFile(blob);
+      const defaultPackingFileName = sanitizeOrderCodeForFileInGas(meta.nomorOrder || meta.nomorResi || meta.scannedCode, "TANPA-ORDER") + "_PACKING_" + sanitizePicForFileInGas(meta.namaPacker, "Packer") + ".mp4";
+      const blob = Utilities.newBlob(decodedBytes, mimeType, meta.fileName || defaultPackingFileName);
+      const driveFile = orderFolder.createFile(blob);
       fileId = driveFile.getId();
       fileUrl = driveFile.getUrl();
     } else if (!fileUrl) {
-      fileUrl = packerFolder.getUrl();
+      fileUrl = orderFolder.getUrl();
     }
 
     // Jika jenis nomor "tidak dikenal" dan masih menunggu pilihan jenis nomor ("awaitingTypeSelection"),
@@ -471,7 +474,7 @@ function doPost(e) {
         status: "ok",
         fileId: fileId,
         fileUrl: fileUrl,
-        folderPath: rootFolder.getName() + "/" + dateFolderName + "/" + packerFolderName,
+        folderPath: "/" + rootFolder.getName() + "/" + dateFolderName + "/" + orderFolderName + "/",
         updatedOrderRows: 0,
         appendedNewRow: false,
         awaitingTypeSelection: true
@@ -484,7 +487,7 @@ function doPost(e) {
       status: "ok",
       fileId: fileId,
       fileUrl: fileUrl,
-      folderPath: rootFolder.getName() + "/" + dateFolderName + "/" + packerFolderName,
+      folderPath: "/" + rootFolder.getName() + "/" + dateFolderName + "/" + orderFolderName + "/",
       updatedOrderRows: writeResult.updatedRows,
       appendedNewRow: writeResult.appendedNewRow,
       previousVideoUrl: writeResult.previousVideoUrl || ""
@@ -562,8 +565,8 @@ function ensureSheetsExist(ss) {
     }
   } catch (e) {}
 
-  // [AWAL BAGIAN YANG DIGANTI DI Google Apps Script: Tab "Data Packing" 7 Kolom (Sisipkan "Jam Packing" Setelah "Tanggal Packing")]
-  // 1. Tab Utama "Data Packing" (7 Kolom: Nomor Order, Nomor Resi, Nama Packer, Tanggal Packing, Jam Packing, Link Video, Perangkat)
+  // [AWAL BAGIAN YANG DIGANTI DI Google Apps Script: Tab "Data Packing" 9 Kolom (Tambahan Product & Ceklis Produk)]
+  // 1. Tab Utama "Data Packing" (9 Kolom: Nomor Order, Nomor Resi, Nama Packer, Tanggal Packing, Jam Packing, Link Video, Perangkat, Product, Ceklis Produk)
   let sheetPacking = ss.getSheetByName(TAB_DATA_PACKING);
   if (!sheetPacking) {
     sheetPacking = ss.insertSheet(TAB_DATA_PACKING);
@@ -574,7 +577,9 @@ function ensureSheetsExist(ss) {
       "Tanggal Packing",
       "Jam Packing",
       "Link Video",
-      "Perangkat"
+      "Perangkat",
+      "Product",
+      "Ceklis Produk"
     ];
     sheetPacking.getRange(1, 1, 1, headersPacking.length).setValues([headersPacking])
       .setFontWeight("bold")
@@ -582,8 +587,8 @@ function ensureSheetsExist(ss) {
       .setFontColor("#ffffff");
     sheetPacking.setFrozenRows(1);
   } else {
-    // Jika Sheet sudah punya data lama (6 kolom tanpa Jam Packing), sisipkan kolom "Jam Packing" otomatis tepat setelah "Tanggal Packing" dan biarkan baris lama kosong
-    let firstRow = sheetPacking.getRange(1, 1, 1, Math.max(7, sheetPacking.getLastColumn())).getValues()[0];
+    // Jika Sheet sudah punya data lama (6 atau 7 kolom), sisipkan kolom yang belum ada secara otomatis
+    let firstRow = sheetPacking.getRange(1, 1, 1, Math.max(9, sheetPacking.getLastColumn())).getValues()[0];
     let colTanggal = findColumnIndexByHeader(firstRow, ["tanggal packing", "tgl packing", "tanggal"]);
     let colJam = findColumnIndexByHeader(firstRow, ["jam packing", "waktu packing", "jam"]);
     if (colJam === -1) {
@@ -595,7 +600,7 @@ function ensureSheetsExist(ss) {
         .setBackground("#0f172a")
         .setFontColor("#ffffff");
       sheetPacking.getRange(2, jamColIndex, Math.max(1, sheetPacking.getMaxRows() - 1), 1).setNumberFormat("HH:mm");
-      firstRow = sheetPacking.getRange(1, 1, 1, Math.max(7, sheetPacking.getLastColumn())).getValues()[0];
+      firstRow = sheetPacking.getRange(1, 1, 1, Math.max(9, sheetPacking.getLastColumn())).getValues()[0];
     }
     const colPerangkat = findColumnIndexByHeader(firstRow, ["perangkat", "nama perangkat", "device"]);
     if (colPerangkat === -1) {
@@ -604,10 +609,28 @@ function ensureSheetsExist(ss) {
         .setFontWeight("bold")
         .setBackground("#0f172a")
         .setFontColor("#ffffff");
+      firstRow = sheetPacking.getRange(1, 1, 1, Math.max(9, sheetPacking.getLastColumn())).getValues()[0];
+    }
+    const colProductInit = findColumnIndexByHeader(firstRow, ["product", "produk", "nama produk"]);
+    if (colProductInit === -1) {
+      const nextColProd = sheetPacking.getLastColumn() + 1;
+      sheetPacking.getRange(1, nextColProd).setValue("Product")
+        .setFontWeight("bold")
+        .setBackground("#0f172a")
+        .setFontColor("#ffffff");
+      firstRow = sheetPacking.getRange(1, 1, 1, Math.max(9, sheetPacking.getLastColumn())).getValues()[0];
+    }
+    const colCeklisInit = findColumnIndexByHeader(firstRow, ["ceklis produk", "ceklis", "checklist"]);
+    if (colCeklisInit === -1) {
+      const nextColCeklis = sheetPacking.getLastColumn() + 1;
+      sheetPacking.getRange(1, nextColCeklis).setValue("Ceklis Produk")
+        .setFontWeight("bold")
+        .setBackground("#0f172a")
+        .setFontColor("#ffffff");
     }
   }
   setupDataPackingFormatting(sheetPacking);
-  // [AKHIR BAGIAN YANG DIGANTI DI Google Apps Script: Tab "Data Packing" 7 Kolom]
+  // [AKHIR BAGIAN YANG DIGANTI DI Google Apps Script: Tab "Data Packing" 9 Kolom]
 
   // [AWAL BAGIAN YANG DIGANTI DI Google Apps Script: Tab "Daftar Packer" 8 Kolom (Kolom ke-8: "Foto Profil")]
   // 2. Tab "Daftar Packer" (8 Kolom Baku: Nama Packer, PIN, Peran, Status, Tanggal Ditambahkan, Gagal Berturut, Terkunci Sampai, Foto Profil)
@@ -748,7 +771,7 @@ function ensureSheetsExist(ss) {
     ]);
   }
 
-  // 7. Tab "Data Pickup" (8 Kolom: Nomor Order, Nomor Resi, Jenis Pickup, Nama Petugas, Tanggal Pickup, Jam Pickup, Link Video, Perangkat)
+  // 7. Tab "Data Pickup" (9 Kolom: Nomor Order, Nomor Resi, Jenis Pickup, Waktu Pickup, Tanggal Pickup, Jam Pickup, Nama Petugas, Perangkat, Link Bukti Pickup)
   let sheetPickup = ss.getSheetByName(TAB_DATA_PICKUP);
   if (!sheetPickup) {
     sheetPickup = ss.insertSheet(TAB_DATA_PICKUP);
@@ -756,11 +779,12 @@ function ensureSheetsExist(ss) {
       "Nomor Order",
       "Nomor Resi",
       "Jenis Pickup",
-      "Nama Petugas",
+      "Waktu Pickup",
       "Tanggal Pickup",
       "Jam Pickup",
-      "Link Video",
-      "Perangkat"
+      "Nama Petugas",
+      "Perangkat",
+      "Link Bukti Pickup"
     ];
     sheetPickup.getRange(1, 1, 1, headersPickup.length).setValues([headersPickup])
       .setFontWeight("bold")
@@ -802,25 +826,49 @@ function readDataPickupRows(ss) {
   var data = sheet.getDataRange().getDisplayValues();
   var richValues = sheet.getDataRange().getRichTextValues();
   if (data.length <= 1) return [];
+  var headers = data[0];
+  var colOrder = findColumnIndexByHeader(headers, ["nomor order", "no order", "order"]);
+  var colResi = findColumnIndexByHeader(headers, ["nomor resi", "no resi", "resi"]);
+  var colJenis = findColumnIndexByHeader(headers, ["jenis pickup", "jenis"]);
+  var colWaktu = findColumnIndexByHeader(headers, ["waktu pickup", "waktu"]);
+  var colTanggal = findColumnIndexByHeader(headers, ["tanggal pickup", "tanggal"]);
+  var colJam = findColumnIndexByHeader(headers, ["jam pickup", "jam"]);
+  var colPetugas = findColumnIndexByHeader(headers, ["nama petugas", "petugas"]);
+  var colPerangkat = findColumnIndexByHeader(headers, ["perangkat", "device"]);
+  var colVideo = findColumnIndexByHeader(headers, ["link bukti pickup", "link video", "bukti pickup", "video"]);
+
   var rows = [];
   for (var i = data.length - 1; i >= 1; i--) {
     var r = data[i];
-    var nomorOrder = String(r[0] || "").trim();
-    var nomorResi = String(r[1] || "").trim();
+    var ordIdx = colOrder > 0 ? colOrder - 1 : 0;
+    var resiIdx = colResi > 0 ? colResi - 1 : 1;
+    var jenisIdx = colJenis > 0 ? colJenis - 1 : 2;
+    var tglIdx = colTanggal > 0 ? colTanggal - 1 : 4;
+    var jamIdx = colJam > 0 ? colJam - 1 : 5;
+    var petIdx = colPetugas > 0 ? colPetugas - 1 : 6;
+    var devIdx = colPerangkat > 0 ? colPerangkat - 1 : 7;
+    var vidIdx = colVideo > 0 ? colVideo - 1 : 8;
+
+    var nomorOrder = String(r[ordIdx] || "").trim();
+    var nomorResi = String(r[resiIdx] || "").trim();
     if (!nomorOrder && !nomorResi) continue;
-    var richCell = richValues[i] && richValues[i][6] ? richValues[i][6] : null;
-    var videoUrl = (richCell && richCell.getLinkUrl()) ? richCell.getLinkUrl() : String(r[6] || "").trim();
+    var richCell = richValues[i] && richValues[i][vidIdx] ? richValues[i][vidIdx] : null;
+    var videoUrl = (richCell && richCell.getLinkUrl()) ? richCell.getLinkUrl() : String(r[vidIdx] || "").trim();
     if (videoUrl === "Lihat video") videoUrl = "";
+    var tglPickup = String(r[tglIdx] || "").trim();
+    var jamPickup = String(r[jamIdx] || "").trim();
+    var waktuPickup = colWaktu > 0 ? String(r[colWaktu - 1] || "").trim() : (tglPickup + " " + jamPickup).trim();
     rows.push({
       id: "gas_pkp_" + i + "_" + (nomorResi || nomorOrder),
       nomorOrder: nomorOrder,
       nomorResi: nomorResi,
-      jenisPickup: String(r[2] || "").trim() === "Instant" ? "Instant" : "Reguler",
-      namaPetugas: String(r[3] || "").trim(),
-      tanggalPickup: String(r[4] || "").trim(),
-      jamPickup: String(r[5] || "").trim(),
-      videoUrl: videoUrl,
-      perangkat: String(r[7] || "").trim()
+      jenisPickup: String(r[jenisIdx] || "").trim() === "Instant" ? "Instant" : "Reguler",
+      waktuPickup: waktuPickup || (tglPickup + " " + jamPickup).trim(),
+      tanggalPickup: tglPickup,
+      jamPickup: jamPickup,
+      namaPetugas: String(r[petIdx] || "").trim(),
+      perangkat: String(r[devIdx] || "").trim(),
+      videoUrl: videoUrl
     });
   }
   return rows;
@@ -848,39 +896,55 @@ function recordPickupToSheetAndDrive(ss, pData) {
     var now = new Date();
     var tanggalPickup = String(pData.tanggalPickup || Utilities.formatDate(now, "Asia/Jakarta", "dd/MM/yyyy")).trim();
     var jamPickup = String(pData.jamPickup || Utilities.formatDate(now, "Asia/Jakarta", "HH:mm")).trim();
+    var waktuPickup = String(pData.waktuPickup || (tanggalPickup + " " + jamPickup).trim()).trim();
     var perangkat = String(pData.perangkat || "").trim();
     var fileUrl = String(pData.linkVideo || "").trim();
     var fileId = "";
 
     if (pData.videoBase64 && String(pData.videoBase64).length > 0) {
       var rootFolder = getOrCreateRootFolder();
-      var dateFolderName = Utilities.formatDate(now, "Asia/Jakarta", "yyyy-MM-dd");
+      var dateFolderName = normalizeDateFolderDDMMYYYYInGas(pData.dateFolder || "");
       var dateFolder = getOrCreateSubFolder(rootFolder, dateFolderName);
-      var pickupRoot = getOrCreateSubFolder(dateFolder, "Pickup");
-      var petugasFolder = getOrCreateSubFolder(pickupRoot, sanitizeFolderName(namaPetugas));
+      var orderFolderName = sanitizeFolderName(String(pData.orderFolderName || buildDriveOrderFolderNameInGas(nomorOrder, nomorResi)));
+      var orderFolder = getOrCreateSubFolder(dateFolder, orderFolderName);
       var decodedBytes = Utilities.base64Decode(String(pData.videoBase64));
       var mimeType = String(pData.mimeType || "video/mp4");
-      var fileName = String(pData.fileName || ("Pickup_" + (nomorOrder || nomorResi) + ".mp4"));
+      var defaultPickupFileName = sanitizeOrderCodeForFileInGas(nomorOrder || nomorResi, "INSTANT") + "_PICKUP_" + sanitizePicForFileInGas(namaPetugas, "Petugas") + (mimeType.toLowerCase().indexOf("mp4") !== -1 ? ".mp4" : ".webm");
+      var fileName = String(pData.fileName || defaultPickupFileName);
       var blob = Utilities.newBlob(decodedBytes, mimeType, fileName);
-      var driveFile = petugasFolder.createFile(blob);
+      var driveFile = orderFolder.createFile(blob);
       fileId = driveFile.getId();
       fileUrl = driveFile.getUrl();
     }
 
+    var headers = sheetPickup.getRange(1, 1, 1, Math.max(8, sheetPickup.getLastColumn())).getDisplayValues()[0];
+    var colOrder = findColumnIndexByHeader(headers, ["nomor order", "no order", "order"]) || 1;
+    var colResi = findColumnIndexByHeader(headers, ["nomor resi", "no resi", "resi"]) || 2;
+    var colJenis = findColumnIndexByHeader(headers, ["jenis pickup", "jenis"]) || 3;
+    var colWaktu = findColumnIndexByHeader(headers, ["waktu pickup", "waktu"]);
+    var colTanggal = findColumnIndexByHeader(headers, ["tanggal pickup", "tanggal"]);
+    var colJam = findColumnIndexByHeader(headers, ["jam pickup", "jam"]);
+    var colPetugas = findColumnIndexByHeader(headers, ["nama petugas", "petugas"]);
+    var colPerangkat = findColumnIndexByHeader(headers, ["perangkat", "device"]);
+    var colVideo = findColumnIndexByHeader(headers, ["link bukti pickup", "link video", "bukti pickup", "video"]);
+
     var newRowNum = sheetPickup.getLastRow() + 1;
-    sheetPickup.getRange(newRowNum, 1).setNumberFormat("@").setValue(nomorOrder);
-    sheetPickup.getRange(newRowNum, 2).setNumberFormat("@").setValue(nomorResi);
-    sheetPickup.getRange(newRowNum, 3).setValue(jenisPickup);
-    sheetPickup.getRange(newRowNum, 4).setValue(namaPetugas);
-    sheetPickup.getRange(newRowNum, 5).setValue(parseToSheetDateObject(tanggalPickup)).setNumberFormat("dd/mm/yyyy");
-    sheetPickup.getRange(newRowNum, 6).setValue(jamPickup).setNumberFormat("HH:mm");
-    if (fileUrl) {
-      var richLink = SpreadsheetApp.newRichTextValue().setText("Lihat video").setLinkUrl(fileUrl).build();
-      sheetPickup.getRange(newRowNum, 7).setRichTextValue(richLink);
-    } else {
-      sheetPickup.getRange(newRowNum, 7).setValue("");
+    if (colOrder > 0) sheetPickup.getRange(newRowNum, colOrder).setNumberFormat("@").setValue(nomorOrder);
+    if (colResi > 0) sheetPickup.getRange(newRowNum, colResi).setNumberFormat("@").setValue(nomorResi);
+    if (colJenis > 0) sheetPickup.getRange(newRowNum, colJenis).setValue(jenisPickup);
+    if (colWaktu > 0) sheetPickup.getRange(newRowNum, colWaktu).setValue(waktuPickup);
+    if (colTanggal > 0) sheetPickup.getRange(newRowNum, colTanggal).setValue(parseToSheetDateObject(tanggalPickup)).setNumberFormat("dd/mm/yyyy");
+    if (colJam > 0) sheetPickup.getRange(newRowNum, colJam).setValue(jamPickup).setNumberFormat("HH:mm");
+    if (colPetugas > 0) sheetPickup.getRange(newRowNum, colPetugas).setValue(namaPetugas);
+    if (colPerangkat > 0) sheetPickup.getRange(newRowNum, colPerangkat).setNumberFormat("@").setValue(perangkat);
+    if (colVideo > 0) {
+      if (fileUrl) {
+        var richLink = SpreadsheetApp.newRichTextValue().setText("Lihat video").setLinkUrl(fileUrl).build();
+        sheetPickup.getRange(newRowNum, colVideo).setRichTextValue(richLink);
+      } else {
+        sheetPickup.getRange(newRowNum, colVideo).setValue("");
+      }
     }
-    sheetPickup.getRange(newRowNum, 8).setNumberFormat("@").setValue(perangkat);
     SpreadsheetApp.flush();
 
     return jsonResponse({
@@ -920,10 +984,10 @@ function recordReturToSheetAndDrive(ss, rData) {
     var perangkat = String(rData.perangkat || "").trim();
 
     var rootFolder = getOrCreateRootFolder();
-    var dateFolderName = Utilities.formatDate(now, "Asia/Jakarta", "yyyy-MM-dd");
+    var dateFolderName = normalizeDateFolderDDMMYYYYInGas(rData.dateFolder || "");
     var dateFolder = getOrCreateSubFolder(rootFolder, dateFolderName);
     var returRoot = getOrCreateSubFolder(dateFolder, "Retur");
-    var itemFolderName = sanitizeFolderName(nomorOrder || nomorResi);
+    var itemFolderName = sanitizeFolderName(buildDriveOrderFolderNameInGas(nomorOrder, nomorResi));
     var itemFolder = getOrCreateSubFolder(returRoot, itemFolderName);
 
     var uploadedPhotoUrls = [];
@@ -946,7 +1010,7 @@ function recordReturToSheetAndDrive(ss, rData) {
     if (rData.videoBase64 && String(rData.videoBase64).length > 0) {
       var vidBytes = Utilities.base64Decode(String(rData.videoBase64));
       var vidMime = String(rData.mimeType || "video/mp4").split(";")[0].trim() || "video/mp4";
-      var vidName = String(rData.videoFileName || ("Retur_Video_" + itemFolderName + ".mp4"));
+      var vidName = String(rData.videoFileName || ("Retur_Video_" + sanitizeOrderCodeForFileInGas(nomorOrder || nomorResi, "RETUR") + ".mp4"));
       var vidBlob = Utilities.newBlob(vidBytes, vidMime, vidName);
       var vidFile = itemFolder.createFile(vidBlob);
       videoUrl = vidFile.getUrl();
@@ -1228,10 +1292,29 @@ function setupDataPackingFormatting(optSheet) {
       .setRanges([rangeColB])
       .build();
 
-    sheetPacking.setConditionalFormatRules([
-      ruleDuplicateOrderRed,
-      ruleDuplicateResiYellow
-    ]);
+    var rulesList = [ruleDuplicateOrderRed, ruleDuplicateResiYellow];
+    var colCeklisFmt = findColumnIndexByHeader(headers, ["ceklis produk", "ceklis", "checklist"]);
+    if (colCeklisFmt > 0) {
+      var rangeCeklis = sheetPacking.getRange(2, colCeklisFmt, 4999, 1);
+      rulesList.push(
+        SpreadsheetApp.newConditionalFormatRule()
+          .whenTextContains("Sesuai")
+          .setBackground("#dcfce7")
+          .setFontColor("#166534")
+          .setBold(true)
+          .setRanges([rangeCeklis])
+          .build(),
+        SpreadsheetApp.newConditionalFormatRule()
+          .whenTextContains("Tidak Sesuai")
+          .setBackground("#fee2e2")
+          .setFontColor("#991b1b")
+          .setBold(true)
+          .setRanges([rangeCeklis])
+          .build()
+      );
+    }
+
+    sheetPacking.setConditionalFormatRules(rulesList);
   } catch (e) {}
 }
 
@@ -2059,7 +2142,7 @@ function writeToDataPackingSheet(ss, meta, fileUrl) {
     var sheetPacking = ss.getSheetByName(TAB_DATA_PACKING);
     if (!sheetPacking) return { updatedRows: 0, appendedNewRow: false };
 
-    var headers = sheetPacking.getRange(1, 1, 1, Math.max(7, sheetPacking.getLastColumn())).getValues()[0];
+    var headers = sheetPacking.getRange(1, 1, 1, Math.max(9, sheetPacking.getLastColumn())).getValues()[0];
     var colTanggalInit = findColumnIndexByHeader(headers, ["tanggal packing", "tgl packing", "tanggal"]);
     var colJamInit = findColumnIndexByHeader(headers, ["jam packing", "waktu packing", "jam"]);
     if (colJamInit === -1) {
@@ -2081,7 +2164,9 @@ function writeToDataPackingSheet(ss, meta, fileUrl) {
       "Tanggal Packing",
       "Jam Packing",
       "Link Video",
-      "Perangkat"
+      "Perangkat",
+      "Product",
+      "Ceklis Produk"
     ];
 
     var colOrder = findColumnIndexByHeader(headers, ["nomor order", "no order", "order id"]);
@@ -2094,6 +2179,16 @@ function writeToDataPackingSheet(ss, meta, fileUrl) {
     if (colPerangkat === -1) {
       colPerangkat = sheetPacking.getLastColumn() + 1;
       sheetPacking.getRange(1, colPerangkat).setValue("Perangkat");
+    }
+    var colProduct = findColumnIndexByHeader(headers, ["product", "produk", "nama produk"]);
+    if (colProduct === -1) {
+      colProduct = sheetPacking.getLastColumn() + 1;
+      sheetPacking.getRange(1, colProduct).setValue("Product").setFontWeight("bold").setBackground("#0f172a").setFontColor("#ffffff");
+    }
+    var colCeklis = findColumnIndexByHeader(headers, ["ceklis produk", "ceklis", "checklist"]);
+    if (colCeklis === -1) {
+      colCeklis = sheetPacking.getLastColumn() + 1;
+      sheetPacking.getRange(1, colCeklis).setValue("Ceklis Produk").setFontWeight("bold").setBackground("#0f172a").setFontColor("#ffffff");
     }
 
     if (colPacker === -1 || colTanggal === -1 || colLink === -1) {
@@ -2112,6 +2207,8 @@ function writeToDataPackingSheet(ss, meta, fileUrl) {
 
     var packerStarted = String(meta.namaPacker || "").trim();
     var perangkatStarted = String(meta.perangkat || "").trim();
+    var productText = String(meta.product || "").trim();
+    var ceklisText = String(meta.ceklisProduk || "").trim();
     var tanggalDateObj = parseToSheetDateObject(meta.tanggalPackingStarted || meta.tanggal || "");
     var jamStartedHHMM = normalizeTimeHHMMInGas(meta.jamPackingStarted || meta.jamMulai || "");
 
@@ -2166,16 +2263,24 @@ function writeToDataPackingSheet(ss, meta, fileUrl) {
             sheetPacking.getRange(sheetRow, colResi).setNumberFormat("@").setValue(targetResiClean);
           }
         }
-        sheetPacking.getRange(sheetRow, colPacker).setValue(packerStarted);
-        sheetPacking.getRange(sheetRow, colTanggal).setValue(tanggalDateObj).setNumberFormat("dd/mm/yyyy");
+        if (packerStarted) sheetPacking.getRange(sheetRow, colPacker).setValue(packerStarted);
+        if (meta.tanggalPackingStarted || meta.tanggal) {
+          sheetPacking.getRange(sheetRow, colTanggal).setValue(tanggalDateObj).setNumberFormat("dd/mm/yyyy");
+        }
         if (colJam > 0 && jamStartedHHMM) {
           sheetPacking.getRange(sheetRow, colJam).setValue(jamStartedHHMM).setNumberFormat("HH:mm");
         }
         if (richLink) {
           sheetPacking.getRange(sheetRow, colLink).setRichTextValue(richLink);
         }
-        if (colPerangkat > 0) {
+        if (colPerangkat > 0 && perangkatStarted) {
           sheetPacking.getRange(sheetRow, colPerangkat).setNumberFormat("@").setValue(perangkatStarted);
+        }
+        if (colProduct > 0 && productText) {
+          sheetPacking.getRange(sheetRow, colProduct).setNumberFormat("@").setValue(productText);
+        }
+        if (colCeklis > 0 && ceklisText) {
+          sheetPacking.getRange(sheetRow, colCeklis).setNumberFormat("@").setValue(ceklisText);
         }
       }
 
@@ -2202,6 +2307,8 @@ function writeToDataPackingSheet(ss, meta, fileUrl) {
     }
     if (richLink) sheetPacking.getRange(newRowNum, colLink).setRichTextValue(richLink);
     if (colPerangkat > 0) sheetPacking.getRange(newRowNum, colPerangkat).setNumberFormat("@").setValue(perangkatStarted);
+    if (colProduct > 0 && productText) sheetPacking.getRange(newRowNum, colProduct).setNumberFormat("@").setValue(productText);
+    if (colCeklis > 0 && ceklisText) sheetPacking.getRange(newRowNum, colCeklis).setNumberFormat("@").setValue(ceklisText);
 
     SpreadsheetApp.flush();
     return { updatedRows: 1, appendedNewRow: true };
@@ -2264,6 +2371,8 @@ function readDataPackingRows(ss) {
   const colJam = findColumnIndexByHeader(headers, ["jam packing", "waktu packing", "jam"]);
   const colLink = findColumnIndexByHeader(headers, ["link video", "video", "link drive"]);
   const colPerangkat = findColumnIndexByHeader(headers, ["perangkat", "nama perangkat", "device"]);
+  const colProduct = findColumnIndexByHeader(headers, ["product", "produk", "nama produk"]);
+  const colCeklis = findColumnIndexByHeader(headers, ["ceklis produk", "ceklis", "checklist"]);
 
   const rows = [];
   for (let i = 1; i < data.length; i++) {
@@ -2315,7 +2424,9 @@ function readDataPackingRows(ss) {
       tanggalPacking: tglStr,
       jamPacking: jamStr,
       linkVideo: linkUrl,
-      perangkat: colPerangkat > 0 ? String(dRow[colPerangkat - 1] || r[colPerangkat - 1] || "").trim() : ""
+      perangkat: colPerangkat > 0 ? String(dRow[colPerangkat - 1] || r[colPerangkat - 1] || "").trim() : "",
+      product: colProduct > 0 ? String(dRow[colProduct - 1] || r[colProduct - 1] || "").trim() : "",
+      ceklisProduk: colCeklis > 0 ? String(dRow[colCeklis - 1] || r[colCeklis - 1] || "").trim() : ""
     });
   }
   return rows;
@@ -2347,6 +2458,33 @@ function sanitizeFolderName(name) {
   return String(name || "Packer").replace(/[\\\\/:*?"<>|]/g, "_").trim() || "Packer";
 }
 
+function sanitizeOrderCodeForFileInGas(rawCode, fallback) {
+  var firstToken = String(rawCode || "").split(",").map(function(s) { return s.trim(); }).filter(function(s) { return Boolean(s) && s !== "-"; })[0] || "";
+  var stripped = firstToken.replace(/^#+/, "").trim();
+  var clean = stripped.replace(/[^a-zA-Z0-9._-]/g, "_").replace(/_+/g, "_").replace(/^_+|_+$/g, "").slice(0, 64);
+  return clean || fallback || "TANPA-ORDER";
+}
+
+function sanitizePicForFileInGas(picName, fallback) {
+  var clean = String(picName || "").trim().replace(/\\s+/g, "_").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 40);
+  return clean || fallback || "Packer";
+}
+
+function buildDriveOrderFolderNameInGas(nomorOrder, fallbackCode) {
+  var cleanOrder = sanitizeOrderCodeForFileInGas(nomorOrder, "");
+  var cleanFallback = sanitizeOrderCodeForFileInGas(fallbackCode, "");
+  var resolved = cleanOrder || cleanFallback || "TANPA-ORDER";
+  return "No. Order #" + resolved;
+}
+
+function normalizeDateFolderDDMMYYYYInGas(rawDateFolder) {
+  var clean = String(rawDateFolder || "").trim();
+  if (/^\\d{2}-\\d{2}-\\d{4}$/.test(clean)) return clean;
+  var iso = clean.match(/^(\\d{4})-(\\d{2})-(\\d{2})$/);
+  if (iso) return iso[3] + "-" + iso[2] + "-" + iso[1];
+  return Utilities.formatDate(new Date(), "Asia/Jakarta", "dd-MM-yyyy");
+}
+
 function jsonResponse(obj) {
   return ContentService
     .createTextOutput(JSON.stringify(obj))
@@ -2357,6 +2495,8 @@ function jsonResponse(obj) {
 export function downloadTemplateCsv(
   type:
     | 'data_order'
+    | 'data_pickup'
+    | 'data_retur'
     | 'daftar_packer'
     | 'log_login'
     | 'log_kejadian'
@@ -2367,14 +2507,27 @@ export function downloadTemplateCsv(
   let filename = '';
 
   if (type === 'data_order') {
-    // [AWAL BAGIAN YANG DIGANTI DI Template CSV Data Packing: 7 Kolom (dengan "Jam Packing" setelah "Tanggal Packing")]
-    filename = 'Template_Data_Packing_7_Kolom_PackBukti.csv';
+    // [AWAL BAGIAN YANG DIGANTI DI Template CSV Data Packing: 9 Kolom (dengan Product & Ceklis Produk)]
+    filename = 'Template_Data_Packing_9_Kolom_PackBukti.csv';
     content = [
-      'Nomor Order,Nomor Resi,Nama Packer,Tanggal Packing,Jam Packing,Link Video,Perangkat',
-      '240812ABCDEF,SPXID049281726,Budi,12/08/2025,09:15,=HYPERLINK("https://drive.google.com/file/d/contoh1/view";"Lihat video"),HP-Gudang-01',
-      '240812GHIJKL,JNAP-99283711,Siti,12/08/2025,10:42,=HYPERLINK("https://drive.google.com/file/d/contoh2/view";"Lihat video"),HP-Gudang-01',
+      'Nomor Order,Nomor Resi,Nama Packer,Tanggal Packing,Jam Packing,Link Video,Perangkat,Product,Ceklis Produk',
+      '240812ABCDEF,SPXID049281726,Budi,12/08/2025,09:15,=HYPERLINK("https://drive.google.com/file/d/contoh1/view";"Lihat video"),HP-Gudang-01,Kaos Polos (Hitam) ×1,✓ Sesuai',
+      '240812GHIJKL,JNAP-99283711,Siti,12/08/2025,10:42,=HYPERLINK("https://drive.google.com/file/d/contoh2/view";"Lihat video"),HP-Gudang-01,Celana Chino (Abu) ×2,✓ Sesuai',
     ].join('\n');
-    // [AKHIR BAGIAN YANG DIGANTI DI Template CSV Data Packing: 7 Kolom]
+    // [AKHIR BAGIAN YANG DIGANTI DI Template CSV Data Packing: 9 Kolom]
+  } else if (type === 'data_pickup') {
+    filename = 'Template_Data_Pickup_9_Kolom_PackBukti.csv';
+    content = [
+      'Nomor Order,Nomor Resi,Jenis Pickup,Waktu Pickup,Tanggal Pickup,Jam Pickup,Nama Petugas,Perangkat,Link Bukti Pickup',
+      '240812ABCDEF,SPXID049281726,Reguler,12/08/2025 14:15,12/08/2025,14:15,Andi,HP-Gudang-01,',
+      '261126AN0XTT7G,,Instant,12/08/2025 15:00,12/08/2025,15:00,Budi,HP-Gudang-01,=HYPERLINK("https://drive.google.com/file/d/contohPickup/view";"Lihat video")',
+    ].join('\n');
+  } else if (type === 'data_retur') {
+    filename = 'Template_Data_Retur_11_Kolom_PackBukti.csv';
+    content = [
+      'Nomor Order,Nomor Resi,Kondisi,Catatan,Jumlah Foto,Link Foto,Link Video,Nama Petugas,Tanggal Retur,Jam Retur,Perangkat',
+      '240812ABCDEF,SPXID049281726,Barang Rusak,Kemasan penyok di sudut,3,https://drive.google.com/file/d/contohFoto1/view,=HYPERLINK("https://drive.google.com/file/d/contohReturVid/view";"Lihat video retur"),Andi,12/08/2025,16:20,HP-Gudang-01',
+    ].join('\n');
   } else if (type === 'daftar_packer') {
     // [AWAL BAGIAN YANG DIGANTI DI Template CSV Daftar Packer: 8 Kolom]
     filename = 'Template_Daftar_Packer_8_Kolom_PackBukti.csv';

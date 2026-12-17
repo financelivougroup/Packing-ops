@@ -14,6 +14,8 @@ import {
   RefreshCw,
   AlertCircle,
   CloudUpload,
+  Check,
+  Package,
 } from 'lucide-react';
 import {
   OrderRow,
@@ -61,6 +63,68 @@ const formatYmdDisplay = (ymd: string): string => {
   if (!ymd || !/^\d{4}-\d{2}-\d{2}$/.test(ymd)) return ymd;
   const [y, m, d] = ymd.split('-');
   return `${d}/${m}/${y}`;
+};
+
+const renderChecklistBadge = (statusText?: string) => {
+  const clean = String(statusText || '').trim();
+  if (!clean) {
+    return <span className="text-neutral-400">-</span>;
+  }
+  const lower = clean.toLowerCase();
+  const isMismatch = clean.startsWith('✗') || lower.includes('tidak sesuai');
+  const isMatch =
+    !isMismatch &&
+    (clean.startsWith('✓') || lower.includes('sesuai')) &&
+    !lower.includes('belum');
+  const isPartial =
+    !isMismatch && !isMatch && (clean.includes('/') || clean.startsWith('✓'));
+
+  if (isMatch) {
+    return (
+      <span
+        data-testid="row-product-checklist-badge"
+        data-status="match"
+        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-500/12 border border-emerald-500/30 text-emerald-700 dark:text-emerald-300 text-[11px] font-bold whitespace-nowrap"
+      >
+        <Check className="w-3 h-3 stroke-[3] shrink-0" />
+        <span>{clean.replace(/^✓\s*/, '') || 'Sesuai'}</span>
+      </span>
+    );
+  }
+  if (isMismatch) {
+    return (
+      <span
+        data-testid="row-product-checklist-badge"
+        data-status="mismatch"
+        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-red-500/12 border border-red-500/35 text-red-700 dark:text-red-300 text-[11px] font-bold whitespace-nowrap"
+      >
+        <AlertCircle className="w-3 h-3 shrink-0" />
+        <span>{clean.replace(/^✗\s*/, '') || 'Tidak Sesuai'}</span>
+      </span>
+    );
+  }
+  if (isPartial) {
+    return (
+      <span
+        data-testid="row-product-checklist-badge"
+        data-status="partial"
+        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500/12 border border-amber-500/35 text-amber-700 dark:text-amber-300 text-[11px] font-bold whitespace-nowrap"
+      >
+        <Check className="w-3 h-3 stroke-[2.5] shrink-0" />
+        <span>{clean.replace(/^✓\s*/, '')}</span>
+      </span>
+    );
+  }
+  return (
+    <span
+      data-testid="row-product-checklist-badge"
+      data-status="pending"
+      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-neutral-100 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 text-neutral-600 dark:text-neutral-300 text-[11px] font-medium whitespace-nowrap"
+    >
+      <CircleDashed className="w-3 h-3 shrink-0" />
+      <span>{clean.replace(/^☐\s*/, '')}</span>
+    </span>
+  );
 };
 
 export const DataOrderView: React.FC<DataOrderViewProps> = ({
@@ -883,6 +947,23 @@ export const DataOrderView: React.FC<DataOrderViewProps> = ({
                   </div>
                 </div>
 
+                {(row.product || row.ceklisProduk) && (
+                  <div
+                    data-testid="mobile-card-product-row"
+                    className="flex items-start justify-between gap-2 pt-2 border-t border-neutral-100 dark:border-neutral-800 text-[11px]"
+                  >
+                    <div className="flex items-start gap-1.5 min-w-0 text-neutral-700 dark:text-neutral-200">
+                      <Package className="w-3.5 h-3.5 text-orange-500 shrink-0 mt-0.5" />
+                      <span className="font-medium leading-snug break-words">
+                        {row.product || '-'}
+                      </span>
+                    </div>
+                    <div className="shrink-0">
+                      {renderChecklistBadge(row.ceklisProduk)}
+                    </div>
+                  </div>
+                )}
+
                 {/* Metadata: Packer, Tanggal, Jam, Perangkat */}
                 <div className="flex items-center flex-wrap gap-x-3 gap-y-1 pt-2 border-t border-neutral-100 dark:border-neutral-800 text-[11px] text-neutral-500 dark:text-neutral-400">
                   <span className="inline-flex items-center gap-1 font-medium text-neutral-700 dark:text-neutral-200">
@@ -957,40 +1038,52 @@ export const DataOrderView: React.FC<DataOrderViewProps> = ({
           <table className="w-full text-left border-collapse">
             <thead className="sticky top-0 z-10 bg-neutral-100 dark:bg-neutral-950 border-b border-neutral-200 dark:border-neutral-800">
               <tr className="text-neutral-500 dark:text-neutral-400 text-[11px] uppercase tracking-wider">
-                <th className="py-3 px-2 xl:px-2.5 font-bold whitespace-nowrap">
+                <th className="py-3 px-1.5 font-bold whitespace-nowrap">
                   Nomor Order
                 </th>
-                <th className="py-3 px-2 xl:px-2.5 font-bold whitespace-nowrap">
+                <th className="py-3 px-1.5 font-bold whitespace-nowrap">
                   Nomor Resi
                 </th>
-                <th className="py-3 px-2 xl:px-2.5 font-bold whitespace-nowrap">
+                <th
+                  data-testid="col-header-product"
+                  className="py-3 px-1.5 font-bold whitespace-nowrap"
+                >
+                  Product
+                </th>
+                <th
+                  data-testid="col-header-ceklis-produk"
+                  className="py-3 px-1.5 font-bold whitespace-nowrap"
+                >
+                  Ceklis Produk
+                </th>
+                <th className="py-3 px-1.5 font-bold whitespace-nowrap">
                   Sumber
                 </th>
-                <th className="py-3 px-2 xl:px-2.5 font-bold whitespace-nowrap">
+                <th className="py-3 px-1.5 font-bold whitespace-nowrap">
                   Packer
                 </th>
-                <th className="py-3 px-2 xl:px-2.5 font-bold whitespace-nowrap">
+                <th className="py-3 px-1.5 font-bold whitespace-nowrap">
                   Tanggal
                 </th>
-                <th className="py-3 px-2 xl:px-2.5 font-bold whitespace-nowrap">
+                <th className="py-3 px-1.5 font-bold whitespace-nowrap">
                   Jam
                 </th>
-                <th className="py-3 px-2 xl:px-2.5 font-bold whitespace-nowrap">
+                <th className="py-3 px-1.5 font-bold whitespace-nowrap">
                   Perangkat
                 </th>
                 <th
                   data-testid="col-header-bukti-packing"
-                  className="py-3 px-2 xl:px-2.5 font-bold whitespace-nowrap"
+                  className="py-3 px-1.5 font-bold whitespace-nowrap"
                 >
                   Bukti Packing
                 </th>
-                <th className="py-3 px-2 xl:px-2.5 font-bold whitespace-nowrap">
+                <th className="py-3 px-1.5 font-bold whitespace-nowrap">
                   Status Pickup
                 </th>
-                <th className="py-3 px-2 xl:px-2.5 font-bold whitespace-nowrap">
+                <th className="py-3 px-1.5 font-bold whitespace-nowrap">
                   Waktu Pickup
                 </th>
-                <th className="py-3 px-2 xl:px-2.5 font-bold whitespace-nowrap">
+                <th className="py-3 px-1.5 font-bold whitespace-nowrap">
                   Bukti Retur
                 </th>
               </tr>
@@ -999,7 +1092,7 @@ export const DataOrderView: React.FC<DataOrderViewProps> = ({
               {filteredRows.length === 0 ? (
                 <tr>
                   <td
-                    colSpan={11}
+                    colSpan={13}
                     className="py-12 text-center text-neutral-500 dark:text-neutral-400"
                   >
                     Tidak ada data packing yang cocok.
@@ -1029,16 +1122,35 @@ export const DataOrderView: React.FC<DataOrderViewProps> = ({
                           : 'hover:bg-neutral-50 dark:hover:bg-neutral-800/40'
                       }`}
                     >
-                      <td className="py-2.5 px-2 xl:px-2.5 font-mono font-bold text-orange-600 dark:text-orange-400 whitespace-nowrap">
+                      <td className="py-2.5 px-1.5 font-mono font-bold text-orange-600 dark:text-orange-400 whitespace-nowrap">
                         {row.nomorOrder || '-'}
                       </td>
-                      <td className="py-2.5 px-2 xl:px-2.5 font-mono font-semibold text-emerald-700 dark:text-emerald-400 whitespace-nowrap">
+                      <td className="py-2.5 px-1.5 font-mono font-semibold text-emerald-700 dark:text-emerald-400 whitespace-nowrap">
                         {row.nomorResi || '-'}
                       </td>
-                      <td className="py-2.5 px-2 xl:px-2.5 whitespace-nowrap">
+                      <td
+                        data-testid="data-packing-product-cell"
+                        title={row.product || ''}
+                        className="py-2.5 px-1.5 max-w-[185px] text-neutral-800 dark:text-neutral-200"
+                      >
+                        {row.product ? (
+                          <span className="font-medium line-clamp-2 leading-snug">
+                            {row.product}
+                          </span>
+                        ) : (
+                          <span className="text-neutral-400">-</span>
+                        )}
+                      </td>
+                      <td
+                        data-testid="data-packing-ceklis-cell"
+                        className="py-2.5 px-1.5 whitespace-nowrap"
+                      >
+                        {renderChecklistBadge(row.ceklisProduk)}
+                      </td>
+                      <td className="py-2.5 px-1.5 whitespace-nowrap">
                         <SourceBadge source={rowSource} size="sm" />
                       </td>
-                      <td className="py-2.5 px-2 xl:px-2.5 whitespace-nowrap">
+                      <td className="py-2.5 px-1.5 whitespace-nowrap">
                         {row.namaPacker ? (
                           <span className="font-medium text-neutral-800 dark:text-neutral-200">
                             {row.namaPacker}
@@ -1047,19 +1159,19 @@ export const DataOrderView: React.FC<DataOrderViewProps> = ({
                           <span className="text-neutral-400">-</span>
                         )}
                       </td>
-                      <td className="py-2.5 px-2 xl:px-2.5 font-mono text-neutral-700 dark:text-neutral-300 whitespace-nowrap">
+                      <td className="py-2.5 px-1.5 font-mono text-neutral-700 dark:text-neutral-300 whitespace-nowrap">
                         {formattedDate || '-'}
                       </td>
                       <td
                         data-testid="data-packing-jam-cell"
-                        className="py-2.5 px-2 xl:px-2.5 font-mono text-neutral-700 dark:text-neutral-300 whitespace-nowrap"
+                        className="py-2.5 px-1.5 font-mono text-neutral-700 dark:text-neutral-300 whitespace-nowrap"
                       >
                         {formattedJam || '-'}
                       </td>
-                      <td className="py-2.5 px-2 xl:px-2.5 font-mono text-neutral-600 dark:text-neutral-400 whitespace-nowrap">
+                      <td className="py-2.5 px-1.5 font-mono text-neutral-600 dark:text-neutral-400 whitespace-nowrap">
                         {row.perangkat || '-'}
                       </td>
-                      <td className="py-2.5 px-2 xl:px-2.5 whitespace-nowrap">
+                      <td className="py-2.5 px-1.5 whitespace-nowrap">
                         {row.linkVideo ? (
                           <a
                             href={row.linkVideo}
@@ -1076,7 +1188,7 @@ export const DataOrderView: React.FC<DataOrderViewProps> = ({
                           <span className="text-neutral-400">-</span>
                         )}
                       </td>
-                      <td className="py-2.5 px-2 xl:px-2.5 whitespace-nowrap">
+                      <td className="py-2.5 px-1.5 whitespace-nowrap">
                         {pickup ? (
                           <span
                             data-testid="row-pickup-status-picked"
@@ -1099,7 +1211,7 @@ export const DataOrderView: React.FC<DataOrderViewProps> = ({
                       </td>
                       <td
                         data-testid="row-pickup-waktu-cell"
-                        className="py-2.5 px-2 xl:px-2.5 font-mono text-neutral-700 dark:text-neutral-300 whitespace-nowrap"
+                        className="py-2.5 px-1.5 font-mono text-neutral-700 dark:text-neutral-300 whitespace-nowrap"
                       >
                         <div className="flex items-center gap-1.5">
                           <span>{pickup ? pickup.waktuPickup : '-'}</span>
@@ -1118,7 +1230,7 @@ export const DataOrderView: React.FC<DataOrderViewProps> = ({
                             )}
                         </div>
                       </td>
-                      <td className="py-2.5 px-2 xl:px-2.5 whitespace-nowrap">
+                      <td className="py-2.5 px-1.5 whitespace-nowrap">
                         {(() => {
                           const retur = findReturForOrderRow(row, returRecords);
                           if (!retur) {

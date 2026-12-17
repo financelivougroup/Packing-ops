@@ -31,11 +31,16 @@ import {
 } from '../utils/packingLogic';
 import {
   RETUR_CONDITIONS,
+  RETUR_INITIAL_PHOTO_TARGET,
+  ReturCaptureStage,
   ReturCondition,
   ReturPhotoItem,
+  ReturPhotoStage,
   ReturRecord,
   buildReturPhotoFileName,
   buildReturVideoFileName,
+  getInitialReturCaptureStage,
+  getNextReturCaptureStage,
   resolveReturOrderIdentity,
   validateReturSubmission,
 } from '../utils/returLogic';
@@ -58,6 +63,7 @@ export interface ReturSavePayload {
     id: string;
     fileName: string;
     dataUrl: string;
+    stage?: ReturPhotoStage;
   }>;
   retainedPhotos: ReturPhotoItem[];
   videoBlob: Blob | null;
@@ -87,6 +93,7 @@ interface DraftPhoto {
   dataUrl?: string; // Baru diambil / diunggah
   serverUrl?: string; // Sudah tersimpan di server/drive
   capturedAt: string;
+  stage?: ReturPhotoStage;
 }
 
 async function compressFileToJpegDataUrl(file: File): Promise<string> {
@@ -170,7 +177,9 @@ export const ReturView: React.FC<ReturViewProps> = ({
   const [activeKondisi, setActiveKondisi] = useState<ReturCondition | ''>('');
   const [activeCatatan, setActiveCatatan] = useState('');
 
-  // Media draft (foto + video)
+  // Media draft (foto + video) & tahap berjenjang retur
+  const [captureStage, setCaptureStage] = useState<ReturCaptureStage>('initial_photos');
+  const captureStageRef = useRef<ReturCaptureStage>('initial_photos');
   const [draftPhotos, setDraftPhotos] = useState<DraftPhoto[]>([]);
   const [draftVideoBlob, setDraftVideoBlob] = useState<Blob | null>(null);
   const [draftVideoUrl, setDraftVideoUrl] = useState<string>('');
@@ -220,6 +229,10 @@ export const ReturView: React.FC<ReturViewProps> = ({
   useEffect(() => {
     cameraBoxModeRef.current = cameraBoxMode;
   }, [cameraBoxMode]);
+
+  useEffect(() => {
+    captureStageRef.current = captureStage;
+  }, [captureStage]);
 
   void activePackerName;
   void onRefreshReturs;
@@ -276,9 +289,9 @@ export const ReturView: React.FC<ReturViewProps> = ({
     setIsRecordingVideo(false);
   }, []);
 
-  // Inisialisasi kamera langsung saat masuk mode 'capture'
+  // Inisialisasi kamera langsung saat masuk mode 'capture' pada tahap pengambilan media
   useEffect(() => {
-    if (viewMode !== 'capture') {
+    if (viewMode !== 'capture' || captureStage === 'summary') {
       stopCaptureCamera();
       return;
     }
@@ -324,7 +337,7 @@ export const ReturView: React.FC<ReturViewProps> = ({
       cancelled = true;
       stopCaptureCamera();
     };
-  }, [viewMode, cameraRetryKey, stopCaptureCamera]);
+  }, [viewMode, captureStage, cameraRetryKey, stopCaptureCamera]);
 
   const openCaptureForCode = useCallback(
     (rawCode: string, existingRecord?: ReturRecord) => {
@@ -346,25 +359,28 @@ export const ReturView: React.FC<ReturViewProps> = ({
         );
         setActiveKondisi(existingRecord.kondisi || '');
         setActiveCatatan(existingRecord.catatan || '');
-        setDraftPhotos(
-          (existingRecord.photos || []).map((p) => ({
-            id: p.id,
-            fileName: p.fileName,
-            previewUrl: p.localDataUrl || p.url,
-            serverUrl: p.url,
-            capturedAt: p.capturedAt,
-          }))
-        );
+        const existingPhotos: DraftPhoto[] = (existingRecord.photos || []).map((p) => ({
+          id: p.id,
+          fileName: p.fileName,
+          previewUrl: p.localDataUrl || p.url,
+          serverUrl: p.url,
+          capturedAt: p.capturedAt,
+          stage: p.stage,
+        }));
+        const hasExistingVid = Boolean(existingRecord.localVideoUrl || existingRecord.videoUrl);
+        const initialStage = getInitialReturCaptureStage({
+          photos: existingPhotos,
+          hasVideo: hasExistingVid,
+          isEditingExisting: true,
+        });
+        setDraftPhotos(existingPhotos);
         setDraftVideoBlob(null);
         setDraftVideoUrl('');
         setDraftVideoFileName(existingRecord.videoFileName || '');
         setDraftVideoDuration(existingRecord.videoDurationSeconds || 0);
         setExistingVideoUrl(existingRecord.localVideoUrl || existingRecord.videoUrl || '');
-        setCaptureMode(
-          (existingRecord.photos?.length || 0) > 0 && !existingRecord.videoUrl
-            ? 'video'
-            : 'photo'
-        );
+        setCaptureStage(initialStage);
+        setCaptureMode(initialStage === 'unboxing_video' ? 'video' : 'photo');
         setCameraBoxMode('idle');
         setViewMode('capture');
         setDetailRecordId(null);
@@ -409,6 +425,7 @@ export const ReturView: React.FC<ReturViewProps> = ({
       setDraftVideoFileName('');
       setDraftVideoDuration(0);
       setExistingVideoUrl('');
+      setCaptureStage('initial_photos');
       setCaptureMode('photo');
       setManualBarcodeInput('');
       setCameraBoxMode('idle');
@@ -621,6 +638,50 @@ export const ReturView: React.FC<ReturViewProps> = ({
     return () => window.removeEventListener('keydown', handleGlobalKeyDown);
   }, [viewMode]);
 
+  const appendCapturedPhotosForStage = useCallback(
+    (incoming: DraftPhoto[], stageContext: ReturCaptureStage) => {
+      const photoStage: ReturPhotoStage =
+        stageContext === 'initial_photos' ? 'before' : 'after';
+
+      setDraftPhotos((prev) => {
+        const existingBefore = prev.filter((p) => p.stage === 'before').length;
+        const allowedIncoming =
+          photoStage === 'before'
+            ? incoming.slice(0, Math.max(0, RETUR_INITIAL_PHOTO_TARGET - existingBefore))
+            : incoming;
+
+        if (allowedIncoming.length === 0) return prev;
+        const tagged = allowedIncoming.map((p) => ({ ...p, stage: photoStage }));
+        const nextList = [...prev, ...tagged];
+
+        if (stageContext === 'initial_photos') {
+          const nextBefore = nextList.filter((p) => p.stage === 'before').length;
+          const nextAfter = nextList.filter((p) => p.stage === 'after').length;
+          const hasVid = Boolean(draftVideoUrl || existingVideoUrl || draftVideoBlob);
+          const nextStage = getNextReturCaptureStage('initial_photos', {
+            beforeCount: nextBefore,
+            afterCount: nextAfter,
+            hasVideo: hasVid,
+          });
+          if (nextStage !== 'initial_photos') {
+            window.setTimeout(() => {
+              setCaptureStage(nextStage);
+              setCaptureMode(nextStage === 'unboxing_video' ? 'video' : 'photo');
+              showToast(
+                'success',
+                nextStage === 'unboxing_video'
+                  ? '3 foto awal selesai! Lanjut rekam video unboxing.'
+                  : '3 foto awal selesai!'
+              );
+            }, 220);
+          }
+        }
+        return nextList;
+      });
+    },
+    [draftVideoBlob, draftVideoUrl, existingVideoUrl, showToast]
+  );
+
   // Ambil foto dari kamera langsung
   const handleSnapPhoto = () => {
     const videoEl = captureVideoRef.current;
@@ -645,19 +706,21 @@ export const ReturView: React.FC<ReturViewProps> = ({
       activeNomorOrder || activeNomorResi || activeScannedCode,
       draftPhotos.length + 1
     );
-    setDraftPhotos((prev) => [
-      ...prev,
-      {
-        id,
-        fileName,
-        previewUrl: dataUrl,
-        dataUrl,
-        capturedAt: now.toLocaleTimeString('id-ID', {
-          hour: '2-digit',
-          minute: '2-digit',
-        }),
-      },
-    ]);
+    appendCapturedPhotosForStage(
+      [
+        {
+          id,
+          fileName,
+          previewUrl: dataUrl,
+          dataUrl,
+          capturedAt: now.toLocaleTimeString('id-ID', {
+            hour: '2-digit',
+            minute: '2-digit',
+          }),
+        },
+      ],
+      captureStageRef.current
+    );
   };
 
   // Upload foto dari galeri / file input (mendukung multi-select)
@@ -669,10 +732,17 @@ export const ReturView: React.FC<ReturViewProps> = ({
     if (files.length === 0) return;
     setFormError('');
 
+    const stageNow = captureStageRef.current;
+    const existingBefore = draftPhotos.filter((p) => p.stage === 'before').length;
+    const filesToProcess =
+      stageNow === 'initial_photos'
+        ? files.slice(0, Math.max(0, RETUR_INITIAL_PHOTO_TARGET - existingBefore))
+        : files;
+
     const added: DraftPhoto[] = [];
-    for (let i = 0; i < files.length; i++) {
+    for (let i = 0; i < filesToProcess.length; i++) {
       try {
-        const dataUrl = await compressFileToJpegDataUrl(files[i]);
+        const dataUrl = await compressFileToJpegDataUrl(filesToProcess[i]);
         const now = new Date();
         const id = `rph_${Date.now()}_${i}_${Math.random().toString(36).slice(2, 5)}`;
         const fileName = buildReturPhotoFileName(
@@ -695,7 +765,7 @@ export const ReturView: React.FC<ReturViewProps> = ({
       }
     }
     if (added.length > 0) {
-      setDraftPhotos((prev) => [...prev, ...added]);
+      appendCapturedPhotosForStage(added, stageNow);
     } else {
       setFormError('Gagal membaca file foto yang dipilih.');
     }
@@ -745,6 +815,14 @@ export const ReturView: React.FC<ReturViewProps> = ({
             )
           );
           setDraftVideoDuration(elapsed);
+
+          if (captureStageRef.current === 'unboxing_video') {
+            window.setTimeout(() => {
+              setCaptureStage('after_photos');
+              setCaptureMode('photo');
+              showToast('success', 'Video unboxing selesai! Lanjut foto barang setelah unboxing.');
+            }, 200);
+          }
         }
         setIsRecordingVideo(false);
       };
@@ -794,6 +872,14 @@ export const ReturView: React.FC<ReturViewProps> = ({
         )
     );
     setDraftVideoDuration(1);
+
+    if (captureStageRef.current === 'unboxing_video') {
+      window.setTimeout(() => {
+        setCaptureStage('after_photos');
+        setCaptureMode('photo');
+        showToast('success', 'Video unboxing siap! Lanjut foto barang setelah unboxing.');
+      }, 200);
+    }
   };
 
   const handleRemoveDraftPhoto = (photoId: string) => {
@@ -839,6 +925,7 @@ export const ReturView: React.FC<ReturViewProps> = ({
           id: p.id,
           fileName: p.fileName,
           dataUrl: p.dataUrl as string,
+          stage: p.stage,
         }));
       const retainedPhotos: ReturPhotoItem[] = draftPhotos
         .filter((p) => !p.dataUrl && Boolean(p.serverUrl))
@@ -847,6 +934,7 @@ export const ReturView: React.FC<ReturViewProps> = ({
           fileName: p.fileName,
           url: p.serverUrl as string,
           capturedAt: p.capturedAt,
+          stage: p.stage,
         }));
 
       const result = await onSaveRetur({
@@ -885,499 +973,708 @@ export const ReturView: React.FC<ReturViewProps> = ({
   );
 
   // =========================================================================
-  // TAMPILAN 2: RUANG KERJA DOKUMENTASI RETUR (1 ORDER/RESI -> FOTO + VIDEO)
+  // TAMPILAN 2: RUANG KERJA DOKUMENTASI RETUR BERTAHAP
+  // Scan -> 3x Foto Awal -> Video Unboxing -> Foto Setelah Unboxing -> Semua Bukti Muncul
   // =========================================================================
   if (viewMode === 'capture') {
     const activeVideoPreview = draftVideoUrl || existingVideoUrl;
-    const hasPhoto = draftPhotos.length > 0;
+    const beforePhotos = draftPhotos.filter((p) => p.stage === 'before');
+    const afterPhotos = draftPhotos.filter((p) => p.stage === 'after');
+    const legacyPhotos = draftPhotos.filter((p) => !p.stage);
     const hasVideo = Boolean(activeVideoPreview);
-    const isCompletePair = hasPhoto && hasVideo;
+    const stageSteps: Array<{ key: ReturCaptureStage; label: string }> = [
+      { key: 'initial_photos', label: `1. Foto Awal (${Math.min(beforePhotos.length, RETUR_INITIAL_PHOTO_TARGET)}/${RETUR_INITIAL_PHOTO_TARGET})` },
+      { key: 'unboxing_video', label: '2. Video Unboxing' },
+      { key: 'after_photos', label: `3. Foto Akhir (${afterPhotos.length})` },
+      { key: 'summary', label: '4. Semua Bukti' },
+    ];
+    const currentStageIndex = stageSteps.findIndex((s) => s.key === captureStage);
 
     return (
       <div
         data-testid="retur-capture-workspace"
+        data-retur-stage={captureStage}
         className="flex-1 min-h-0 h-full w-full overflow-y-auto overscroll-contain"
       >
-        <div className="max-w-6xl mx-auto w-full space-y-4 pb-6">
-        {/* Baris Header Kembali + Identitas Order/Resi */}
-        <div className="flex flex-wrap items-center justify-between gap-3 bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-2xl px-4 py-3">
-          <div className="flex items-center gap-3 min-w-0">
-            <button
-              type="button"
-              data-testid="retur-back-btn"
-              onClick={() => {
-                if (isRecordingVideo) return;
-                stopCaptureCamera();
-                setViewMode('list');
-              }}
-              disabled={isRecordingVideo}
-              aria-label="Kembali ke daftar retur"
-              className="w-10 h-10 rounded-xl border border-neutral-200 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-800 hover:bg-neutral-100 dark:hover:bg-neutral-700 flex items-center justify-center text-neutral-700 dark:text-neutral-200 shrink-0 cursor-pointer disabled:opacity-40"
-            >
-              <ArrowLeft className="w-4 h-4" />
-            </button>
-            <div className="min-w-0">
-              <div className="flex items-center gap-2 text-xs text-neutral-500 dark:text-neutral-400">
-                <span>Proses Retur</span>
-                <span aria-hidden="true">·</span>
-                <span className="font-medium text-neutral-700 dark:text-neutral-300">
-                  {activeDetectedLabel}
-                </span>
-              </div>
-              <h2
-                data-testid="retur-active-identifier"
-                className="text-base sm:text-lg font-bold font-mono tracking-tight text-neutral-900 dark:text-white truncate"
-              >
-                {activeNomorResi || activeNomorOrder || activeScannedCode}
-              </h2>
-            </div>
-          </div>
-
-          {/* Ringkasan Kelengkapan Foto & Video (clean unboxed metadata) */}
-          <div className="flex items-center gap-3 text-xs font-medium text-neutral-600 dark:text-neutral-300 tabular-nums">
-            <span
-              data-testid="retur-draft-photo-count"
-              className={
-                hasPhoto
-                  ? 'text-emerald-700 dark:text-emerald-400 font-semibold'
-                  : 'text-neutral-500 dark:text-neutral-400'
-              }
-            >
-              Foto: {draftPhotos.length}
-            </span>
-            <span aria-hidden="true" className="text-neutral-300 dark:text-neutral-700">
-              ·
-            </span>
-            <span
-              data-testid="retur-draft-video-status"
-              className={
-                hasVideo
-                  ? 'text-emerald-700 dark:text-emerald-400 font-semibold'
-                  : 'text-neutral-500 dark:text-neutral-400'
-              }
-            >
-              Video: {hasVideo ? 'Ada' : 'Belum'}
-            </span>
-            {isCompletePair && (
-              <>
-                <span aria-hidden="true" className="text-neutral-300 dark:text-neutral-700">
-                  ·
-                </span>
-                <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400 font-semibold">
-                  <CheckCircle2 className="w-3.5 h-3.5" />
-                  Lengkap
-                </span>
-              </>
-            )}
-          </div>
-        </div>
-
-        {/* Grid 2 Kolom di Desktop, Bertumpuk Rapi di Mobile */}
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
-          {/* KOLOM KIRI: KAMERA LANGSUNG (SWITCH FOTO / VIDEO) + UPLOAD GALERI */}
-          <div className="lg:col-span-7 bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-2xl overflow-hidden">
-            {/* Switch Mode Foto / Video */}
-            <div className="px-4 py-3 border-b border-neutral-200 dark:border-neutral-800 flex items-center justify-between gap-2">
-              <div
-                role="tablist"
-                aria-label="Mode kamera retur"
-                className="inline-flex items-center gap-1 p-1 rounded-xl bg-neutral-100 dark:bg-neutral-800"
-              >
+        <div className="max-w-5xl mx-auto w-full space-y-4 pb-6">
+          {/* Baris Header Kembali + Identitas Order/Resi */}
+          <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-2xl px-4 py-3 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
                 <button
                   type="button"
-                  role="tab"
-                  aria-selected={captureMode === 'photo'}
-                  data-testid="retur-mode-photo-btn"
+                  data-testid="retur-back-btn"
+                  onClick={() => {
+                    if (isRecordingVideo) return;
+                    stopCaptureCamera();
+                    setViewMode('list');
+                  }}
                   disabled={isRecordingVideo}
-                  onClick={() => setCaptureMode('photo')}
-                  className={`h-9 px-3.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer disabled:opacity-50 ${
-                    captureMode === 'photo'
-                      ? 'bg-white dark:bg-neutral-900 text-neutral-900 dark:text-white shadow-sm'
-                      : 'text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-white'
-                  }`}
+                  aria-label="Kembali ke daftar retur"
+                  className="w-10 h-10 rounded-xl border border-neutral-200 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-800 hover:bg-neutral-100 dark:hover:bg-neutral-700 flex items-center justify-center text-neutral-700 dark:text-neutral-200 shrink-0 cursor-pointer disabled:opacity-40"
                 >
-                  <Camera className="w-4 h-4 shrink-0" />
-                  <span>Ambil Foto</span>
+                  <ArrowLeft className="w-4 h-4" />
                 </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={captureMode === 'video'}
-                  data-testid="retur-mode-video-btn"
-                  disabled={isRecordingVideo}
-                  onClick={() => setCaptureMode('video')}
-                  className={`h-9 px-3.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer disabled:opacity-50 ${
-                    captureMode === 'video'
-                      ? 'bg-white dark:bg-neutral-900 text-neutral-900 dark:text-white shadow-sm'
-                      : 'text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-white'
-                  }`}
-                >
-                  <Video className="w-4 h-4 shrink-0" />
-                  <span>Rekam Video</span>
-                </button>
-              </div>
-
-              {cameraError && (
-                <button
-                  type="button"
-                  onClick={() => setCameraRetryKey((k) => k + 1)}
-                  className="h-9 px-3 rounded-lg text-xs font-semibold text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
-                >
-                  <RefreshCw className="w-3.5 h-3.5" />
-                  <span>Coba Kamera</span>
-                </button>
-              )}
-            </div>
-
-            {/* Viewfinder Kamera */}
-            <div className="relative aspect-[4/3] sm:aspect-video bg-neutral-950 flex items-center justify-center overflow-hidden">
-              <video
-                ref={captureVideoRef}
-                autoPlay
-                playsInline
-                muted
-                className={`w-full h-full object-cover ${cameraError ? 'hidden' : 'block'}`}
-              />
-
-              {shutterFlash && (
-                <div className="absolute inset-0 bg-white/80 pointer-events-none transition-opacity" />
-              )}
-
-              {cameraError && (
-                <div className="p-6 text-center max-w-sm space-y-2">
-                  <CameraOff className="w-9 h-9 text-neutral-500 mx-auto" />
-                  <p className="text-xs text-neutral-300 leading-relaxed">
-                    {cameraError}
-                  </p>
-                </div>
-              )}
-
-              {/* Indikator REC saat merekam video */}
-              {isRecordingVideo && (
-                <div
-                  data-testid="retur-rec-timer"
-                  className="absolute top-3 left-3 px-3 py-1.5 rounded-full bg-red-600/90 text-white text-xs font-mono font-bold tabular-nums inline-flex items-center gap-2 shadow-md"
-                >
-                  <span className="w-2 h-2 rounded-full bg-white animate-pulse" />
-                  <span>REC {formatDurationMMSS(recordingSeconds)}</span>
-                </div>
-              )}
-            </div>
-
-            {/* Kontrol Aksi Kamera + Fallback Upload Galeri */}
-            <div className="p-4 flex flex-wrap items-center justify-between gap-3 bg-neutral-50 dark:bg-neutral-950/60 border-t border-neutral-200 dark:border-neutral-800">
-              {captureMode === 'photo' ? (
-                <>
-                  <button
-                    type="button"
-                    data-testid="retur-snap-photo-btn"
-                    onClick={handleSnapPhoto}
-                    disabled={Boolean(cameraError)}
-                    className="flex-1 min-w-[160px] min-h-[44px] px-4 py-2.5 rounded-xl bg-orange-500 hover:bg-orange-600 active:scale-[0.99] disabled:opacity-45 text-white font-semibold text-sm inline-flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer transition-all"
-                  >
-                    <Camera className="w-4 h-4 shrink-0" />
-                    <span>Jepret Foto</span>
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="retur-upload-photo-btn"
-                    onClick={() => photoFileInputRef.current?.click()}
-                    className="min-h-[44px] px-4 py-2.5 rounded-xl bg-white dark:bg-neutral-900 hover:bg-neutral-100 dark:hover:bg-neutral-800 border border-neutral-300 dark:border-neutral-700 text-neutral-800 dark:text-neutral-100 font-semibold text-xs sm:text-sm inline-flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer"
-                  >
-                    <Upload className="w-4 h-4 shrink-0" />
-                    <span>Upload Foto</span>
-                  </button>
-                </>
-              ) : (
-                <>
-                  {!isRecordingVideo ? (
-                    <button
-                      type="button"
-                      data-testid="retur-start-video-btn"
-                      onClick={handleStartVideoRecording}
-                      disabled={Boolean(cameraError)}
-                      className="flex-1 min-w-[160px] min-h-[44px] px-4 py-2.5 rounded-xl bg-red-600 hover:bg-red-700 active:scale-[0.99] disabled:opacity-45 text-white font-semibold text-sm inline-flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer transition-all"
-                    >
-                      <Video className="w-4 h-4 shrink-0" />
-                      <span>Mulai Rekam Video</span>
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      data-testid="retur-stop-video-btn"
-                      onClick={handleStopVideoRecording}
-                      className="flex-1 min-w-[160px] min-h-[44px] px-4 py-2.5 rounded-xl bg-red-600 hover:bg-red-700 active:scale-[0.99] text-white font-semibold text-sm inline-flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer transition-all"
-                    >
-                      <StopCircle className="w-4 h-4 shrink-0" />
-                      <span>Stop Rekaman ({formatDurationMMSS(recordingSeconds)})</span>
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    data-testid="retur-upload-video-btn"
-                    disabled={isRecordingVideo}
-                    onClick={() => videoFileInputRef.current?.click()}
-                    className="min-h-[44px] px-4 py-2.5 rounded-xl bg-white dark:bg-neutral-900 hover:bg-neutral-100 dark:hover:bg-neutral-800 border border-neutral-300 dark:border-neutral-700 text-neutral-800 dark:text-neutral-100 font-semibold text-xs sm:text-sm inline-flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer disabled:opacity-50"
-                  >
-                    <Upload className="w-4 h-4 shrink-0" />
-                    <span>Upload Video</span>
-                  </button>
-                </>
-              )}
-
-              <input
-                ref={photoFileInputRef}
-                data-testid="retur-photo-file-input"
-                type="file"
-                accept="image/*"
-                multiple
-                onChange={(e) => void handlePhotoFilesSelected(e)}
-                className="hidden"
-              />
-              <input
-                ref={videoFileInputRef}
-                data-testid="retur-video-file-input"
-                type="file"
-                accept="video/*"
-                onChange={handleVideoFileSelected}
-                className="hidden"
-              />
-            </div>
-          </div>
-
-          {/* KOLOM KANAN: DETAIL ORDER/RESI + GALERI FOTO + PREVIEW VIDEO + SIMPAN */}
-          <div className="lg:col-span-5 space-y-4">
-            {/* Nomor Order & Nomor Resi (opsional lengkapi pasangan) */}
-            <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-2xl p-4 space-y-3">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label
-                    htmlFor="retur-order-input"
-                    className="block text-xs font-semibold text-neutral-600 dark:text-neutral-400 mb-1"
-                  >
-                    Nomor Order
-                  </label>
-                  <input
-                    id="retur-order-input"
-                    data-testid="retur-order-field"
-                    type="text"
-                    value={activeNomorOrder}
-                    onChange={(e) => setActiveNomorOrder(e.target.value)}
-                    placeholder="Opsional jika sudah ada resi"
-                    className="w-full h-10 px-3 rounded-xl bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 text-sm font-mono text-neutral-900 dark:text-white focus:outline-none focus:border-orange-500"
-                  />
-                </div>
-                <div>
-                  <label
-                    htmlFor="retur-resi-input"
-                    className="block text-xs font-semibold text-neutral-600 dark:text-neutral-400 mb-1"
-                  >
-                    Nomor Resi
-                  </label>
-                  <input
-                    id="retur-resi-input"
-                    data-testid="retur-resi-field"
-                    type="text"
-                    value={activeNomorResi}
-                    onChange={(e) => setActiveNomorResi(e.target.value)}
-                    placeholder="Opsional jika sudah ada order"
-                    className="w-full h-10 px-3 rounded-xl bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 text-sm font-mono text-neutral-900 dark:text-white focus:outline-none focus:border-orange-500"
-                  />
-                </div>
-              </div>
-
-              {/* Bagian Foto Bukti */}
-              <div className="pt-3 border-t border-neutral-200 dark:border-neutral-800 space-y-2.5">
-                <div className="flex items-center justify-between">
-                  <h3 className="text-xs font-bold text-neutral-800 dark:text-neutral-200">
-                    Foto Bukti ({draftPhotos.length})
-                  </h3>
-                  <button
-                    type="button"
-                    onClick={() => photoFileInputRef.current?.click()}
-                    className="text-xs font-semibold text-orange-600 dark:text-orange-400 hover:underline inline-flex items-center gap-1 cursor-pointer"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    <span>Tambah dari Galeri</span>
-                  </button>
-                </div>
-
-                {draftPhotos.length === 0 ? (
-                  <p className="text-xs text-neutral-500 dark:text-neutral-400 py-2">
-                    Belum ada foto. Jepret dari kamera di samping atau upload dari galeri.
-                  </p>
-                ) : (
-                  <div
-                    data-testid="retur-draft-photos-grid"
-                    className="grid grid-cols-3 gap-2"
-                  >
-                    {draftPhotos.map((photo, idx) => (
-                      <div
-                        key={photo.id}
-                        className="relative group aspect-square rounded-xl overflow-hidden bg-neutral-100 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700"
-                      >
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setLightboxImage({
-                              urls: draftPhotos.map((p) => p.previewUrl),
-                              index: idx,
-                              title: activeNomorResi || activeNomorOrder,
-                            })
-                          }
-                          aria-label={`Lihat foto retur ${idx + 1}`}
-                          className="w-full h-full cursor-pointer"
-                        >
-                          <img
-                            src={photo.previewUrl}
-                            alt={`Foto retur ${idx + 1}`}
-                            referrerPolicy="no-referrer"
-                            className="w-full h-full object-cover"
-                          />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleRemoveDraftPhoto(photo.id)}
-                          aria-label={`Hapus foto retur ${idx + 1}`}
-                          className="absolute top-1 right-1 w-7 h-7 rounded-full bg-black/70 hover:bg-red-600 text-white flex items-center justify-center cursor-pointer transition-colors"
-                        >
-                          <X className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    ))}
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2 text-xs text-neutral-500 dark:text-neutral-400">
+                    <span>Proses Retur</span>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-medium text-neutral-700 dark:text-neutral-300">
+                      {activeDetectedLabel}
+                    </span>
                   </div>
+                  <h2
+                    data-testid="retur-active-identifier"
+                    className="text-base sm:text-lg font-bold font-mono tracking-tight text-neutral-900 dark:text-white truncate"
+                  >
+                    {activeNomorResi || activeNomorOrder || activeScannedCode}
+                  </h2>
+                </div>
+              </div>
+
+              <div className="text-xs font-semibold text-neutral-600 dark:text-neutral-300 tabular-nums">
+                Tahap {Math.max(1, currentStageIndex + 1)} / 4
+              </div>
+            </div>
+
+            {/* Stepper Tahapan Retur */}
+            <div
+              data-testid="retur-stage-stepper"
+              className="grid grid-cols-2 sm:grid-cols-4 gap-2"
+            >
+              {stageSteps.map((step, idx) => {
+                const isActive = step.key === captureStage;
+                const isDone =
+                  (step.key === 'initial_photos' && beforePhotos.length >= RETUR_INITIAL_PHOTO_TARGET) ||
+                  (step.key === 'unboxing_video' && hasVideo) ||
+                  (step.key === 'after_photos' && afterPhotos.length >= 1 && captureStage === 'summary') ||
+                  idx < currentStageIndex;
+                return (
+                  <div
+                    key={step.key}
+                    data-testid={`retur-step-${step.key}`}
+                    className={`px-3 py-2 rounded-xl border text-xs font-semibold flex items-center gap-1.5 transition-colors ${
+                      isActive
+                        ? 'bg-orange-500/12 border-orange-500 text-orange-600 dark:text-orange-400'
+                        : isDone
+                        ? 'bg-emerald-500/10 border-emerald-500/35 text-emerald-700 dark:text-emerald-400'
+                        : 'bg-neutral-50 dark:bg-neutral-950 border-neutral-200 dark:border-neutral-800 text-neutral-500 dark:text-neutral-400'
+                    }`}
+                  >
+                    {isDone && !isActive && <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />}
+                    <span className="truncate tabular-nums">{step.label}</span>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Input file tersembunyi untuk foto & video */}
+          <input
+            ref={photoFileInputRef}
+            data-testid="retur-photo-file-input"
+            type="file"
+            accept="image/*"
+            multiple={captureStage !== 'after_photos' ? true : true}
+            onChange={(e) => void handlePhotoFilesSelected(e)}
+            className="hidden"
+          />
+          <input
+            ref={videoFileInputRef}
+            data-testid="retur-video-file-input"
+            type="file"
+            accept="video/*"
+            onChange={handleVideoFileSelected}
+            className="hidden"
+          />
+
+          {/* TAHAP 1 - 3: FOKUS KAMERA SESUAI TAHAP (MEDIA BARU TAMPIL SEMUA DI TAHAP 4) */}
+          {captureStage !== 'summary' ? (
+            <div className="max-w-3xl mx-auto w-full bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-2xl overflow-hidden shadow-xs">
+              {/* Banner Instruksi Tahap Aktif */}
+              <div className="px-4 py-3.5 border-b border-neutral-200 dark:border-neutral-800 flex flex-wrap items-center justify-between gap-2">
+                <div className="space-y-0.5">
+                  <div className="text-sm font-bold text-neutral-900 dark:text-white">
+                    {captureStage === 'initial_photos' &&
+                      `Ambil 3 Foto Awal (${beforePhotos.length}/${RETUR_INITIAL_PHOTO_TARGET})`}
+                    {captureStage === 'unboxing_video' && 'Rekam Video Unboxing'}
+                    {captureStage === 'after_photos' &&
+                      `Ambil Foto Setelah Unboxing (${afterPhotos.length} diambil)`}
+                  </div>
+                  <p className="text-xs text-neutral-500 dark:text-neutral-400">
+                    {captureStage === 'initial_photos' &&
+                      'Foto kondisi paket sebelum dibuka sebanyak 3x, setelah lengkap otomatis lanjut ke video unboxing.'}
+                    {captureStage === 'unboxing_video' &&
+                      'Rekam atau upload video unboxing paket, setelah selesai otomatis lanjut ke tahap foto akhir.'}
+                    {captureStage === 'after_photos' &&
+                      'Ambil foto barang setelah paket dibuka, lalu klik Selesai untuk menampilkan semua bukti.'}
+                  </p>
+                </div>
+
+                {cameraError && (
+                  <button
+                    type="button"
+                    onClick={() => setCameraRetryKey((k) => k + 1)}
+                    className="h-9 px-3 rounded-lg text-xs font-semibold text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>Coba Kamera</span>
+                  </button>
                 )}
               </div>
 
-              {/* Bagian Video Unboxing Retur */}
-              <div className="pt-3 border-t border-neutral-200 dark:border-neutral-800 space-y-2.5">
-                <div className="flex items-center justify-between">
-                  <h3 className="text-xs font-bold text-neutral-800 dark:text-neutral-200">
-                    Video Unboxing Retur
-                  </h3>
-                  {draftVideoUrl && (
-                    <button
-                      type="button"
-                      onClick={handleClearDraftVideo}
-                      className="text-xs font-semibold text-red-600 dark:text-red-400 hover:underline inline-flex items-center gap-1 cursor-pointer"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                      <span>Hapus Video</span>
-                    </button>
-                  )}
-                </div>
-
-                {activeVideoPreview ? (
-                  <div
-                    data-testid="retur-draft-video-preview"
-                    className="space-y-2"
-                  >
-                    {isDirectPlayableVideoUrl(activeVideoPreview) ? (
-                      <video
-                        src={activeVideoPreview}
-                        controls
-                        playsInline
-                        className="w-full max-h-48 rounded-xl bg-black border border-neutral-200 dark:border-neutral-700"
-                      />
-                    ) : (
-                      <a
-                        href={activeVideoPreview}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1.5 text-xs font-semibold text-orange-600 dark:text-orange-400 hover:underline"
-                      >
-                        <ExternalLink className="w-3.5 h-3.5" />
-                        <span>Buka video retur tersimpan</span>
-                      </a>
-                    )}
-                    <div className="text-[11px] text-neutral-500 dark:text-neutral-400 flex items-center justify-between gap-2">
-                      <span className="truncate font-mono">
-                        {draftVideoFileName || 'Video retur siap diunggah'}
-                      </span>
-                      {draftVideoDuration > 0 && (
-                        <span className="tabular-nums shrink-0">
-                          {formatDurationMMSS(draftVideoDuration)}
-                        </span>
-                      )}
-                    </div>
+              {/* Progress Slot Khusus Tahap 1 (3x Foto Awal) */}
+              {captureStage === 'initial_photos' && (
+                <div className="px-4 py-2.5 bg-neutral-50 dark:bg-neutral-950/60 border-b border-neutral-200 dark:border-neutral-800 flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-2 flex-1">
+                    {[0, 1, 2].map((slotIdx) => {
+                      const filled = Boolean(beforePhotos[slotIdx]);
+                      return (
+                        <div
+                          key={slotIdx}
+                          data-testid={`retur-initial-slot-${slotIdx + 1}`}
+                          className={`flex-1 h-9 rounded-lg border text-xs font-bold flex items-center justify-center gap-1.5 transition-colors ${
+                            filled
+                              ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-700 dark:text-emerald-400'
+                              : 'bg-white dark:bg-neutral-900 border-neutral-200 dark:border-neutral-800 text-neutral-400'
+                          }`}
+                        >
+                          {filled ? (
+                            <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                          ) : (
+                            <Camera className="w-3.5 h-3.5 shrink-0" />
+                          )}
+                          <span>Foto {slotIdx + 1}</span>
+                        </div>
+                      );
+                    })}
                   </div>
-                ) : (
-                  <p className="text-xs text-neutral-500 dark:text-neutral-400 py-1">
-                    Belum ada video. Pilih tab &ldquo;Rekam Video&rdquo; di kamera atau upload file video.
-                  </p>
-                )}
-              </div>
-
-              {/* Kondisi & Catatan Retur */}
-              <div className="pt-3 border-t border-neutral-200 dark:border-neutral-800 space-y-2.5">
-                <span className="block text-xs font-bold text-neutral-800 dark:text-neutral-200">
-                  Kondisi Barang (Opsional)
-                </span>
-                <div className="flex flex-wrap gap-1.5">
-                  {RETUR_CONDITIONS.map((cond) => {
-                    const selected = activeKondisi === cond;
-                    return (
-                      <button
-                        key={cond}
-                        type="button"
-                        onClick={() =>
-                          setActiveKondisi((prev) => (prev === cond ? '' : cond))
-                        }
-                        className={`min-h-[34px] px-3 py-1 rounded-lg text-xs font-medium border transition-colors cursor-pointer whitespace-nowrap ${
-                          selected
-                            ? 'bg-orange-500 text-white border-orange-500'
-                            : 'bg-neutral-50 dark:bg-neutral-950 text-neutral-700 dark:text-neutral-300 border-neutral-200 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-neutral-800'
-                        }`}
-                      >
-                        {cond}
-                      </button>
-                    );
-                  })}
                 </div>
-                <textarea
-                  data-testid="retur-notes-input"
-                  value={activeCatatan}
-                  onChange={(e) => setActiveCatatan(e.target.value)}
-                  rows={2}
-                  placeholder="Catatan kondisi retur (mis. dus penyok, kurang 1 item, segel rusak)..."
-                  className="w-full px-3 py-2 rounded-xl bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 text-xs text-neutral-900 dark:text-white placeholder:text-neutral-400 focus:outline-none focus:border-orange-500 resize-none"
+              )}
+
+              {/* Viewfinder Kamera */}
+              <div className="relative aspect-[4/3] sm:aspect-video bg-neutral-950 flex items-center justify-center overflow-hidden">
+                <video
+                  ref={captureVideoRef}
+                  autoPlay
+                  playsInline
+                  muted
+                  className={`w-full h-full object-cover ${cameraError ? 'hidden' : 'block'}`}
                 />
+
+                {shutterFlash && (
+                  <div className="absolute inset-0 bg-white/80 pointer-events-none transition-opacity" />
+                )}
+
+                {cameraError && (
+                  <div className="p-6 text-center max-w-sm space-y-2">
+                    <CameraOff className="w-9 h-9 text-neutral-500 mx-auto" />
+                    <p className="text-xs text-neutral-300 leading-relaxed">
+                      {cameraError}
+                    </p>
+                  </div>
+                )}
+
+                {isRecordingVideo && (
+                  <div
+                    data-testid="retur-rec-timer"
+                    className="absolute top-3 left-3 px-3 py-1.5 rounded-full bg-red-600/90 text-white text-xs font-mono font-bold tabular-nums inline-flex items-center gap-2 shadow-md"
+                  >
+                    <span className="w-2 h-2 rounded-full bg-white animate-pulse" />
+                    <span>REC {formatDurationMMSS(recordingSeconds)}</span>
+                  </div>
+                )}
               </div>
 
               {formError && (
                 <div
                   data-testid="retur-form-error"
                   role="alert"
-                  className="px-3 py-2 rounded-xl bg-red-50 dark:bg-red-950/60 border border-red-200 dark:border-red-800/70 text-red-700 dark:text-red-300 text-xs font-medium flex items-start gap-2"
+                  className="mx-4 mt-3 px-3 py-2 rounded-xl bg-red-50 dark:bg-red-950/60 border border-red-200 dark:border-red-800/70 text-red-700 dark:text-red-300 text-xs font-medium flex items-start gap-2"
                 >
                   <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
                   <span>{formError}</span>
                 </div>
               )}
 
-              {/* Tombol Simpan Utama */}
-              <button
-                type="button"
-                data-testid="retur-save-btn"
-                disabled={isSaving || isRecordingVideo}
-                onClick={() => void handleSubmitRetur()}
-                className="w-full min-h-[48px] px-4 py-3 rounded-xl bg-orange-500 hover:bg-orange-600 active:scale-[0.99] disabled:opacity-55 text-white font-bold text-sm inline-flex items-center justify-center gap-2 shadow-sm cursor-pointer transition-all"
-              >
-                {isSaving ? (
+              {/* Kontrol Aksi Kamera Sesuai Tahap */}
+              <div className="p-4 flex flex-wrap items-center justify-between gap-3 bg-neutral-50 dark:bg-neutral-950/60 border-t border-neutral-200 dark:border-neutral-800">
+                {captureStage === 'initial_photos' && (
                   <>
-                    <Loader2 className="w-4 h-4 animate-spin shrink-0" />
-                    <span>Menyimpan Bukti Retur...</span>
-                  </>
-                ) : (
-                  <>
-                    <CheckCircle2 className="w-4 h-4 shrink-0" />
-                    <span>Simpan Bukti Retur</span>
+                    <button
+                      type="button"
+                      data-testid="retur-snap-photo-btn"
+                      onClick={handleSnapPhoto}
+                      disabled={Boolean(cameraError) || beforePhotos.length >= RETUR_INITIAL_PHOTO_TARGET}
+                      className="flex-1 min-w-[160px] min-h-[46px] px-4 py-2.5 rounded-xl bg-orange-500 hover:bg-orange-600 active:scale-[0.99] disabled:opacity-45 text-white font-semibold text-sm inline-flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer transition-all"
+                    >
+                      <Camera className="w-4 h-4 shrink-0" />
+                      <span>
+                        Jepret Foto ({Math.min(beforePhotos.length + 1, RETUR_INITIAL_PHOTO_TARGET)}/{RETUR_INITIAL_PHOTO_TARGET})
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="retur-upload-photo-btn"
+                      onClick={() => photoFileInputRef.current?.click()}
+                      className="min-h-[46px] px-4 py-2.5 rounded-xl bg-white dark:bg-neutral-900 hover:bg-neutral-100 dark:hover:bg-neutral-800 border border-neutral-300 dark:border-neutral-700 text-neutral-800 dark:text-neutral-100 font-semibold text-xs sm:text-sm inline-flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer"
+                    >
+                      <Upload className="w-4 h-4 shrink-0" />
+                      <span>Upload Foto</span>
+                    </button>
                   </>
                 )}
-              </button>
+
+                {captureStage === 'unboxing_video' && (
+                  <>
+                    {!isRecordingVideo ? (
+                      <button
+                        type="button"
+                        data-testid="retur-start-video-btn"
+                        onClick={handleStartVideoRecording}
+                        disabled={Boolean(cameraError)}
+                        className="flex-1 min-w-[160px] min-h-[46px] px-4 py-2.5 rounded-xl bg-red-600 hover:bg-red-700 active:scale-[0.99] disabled:opacity-45 text-white font-semibold text-sm inline-flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer transition-all"
+                      >
+                        <Video className="w-4 h-4 shrink-0" />
+                        <span>Mulai Rekam Video Unboxing</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        data-testid="retur-stop-video-btn"
+                        onClick={handleStopVideoRecording}
+                        className="flex-1 min-w-[160px] min-h-[46px] px-4 py-2.5 rounded-xl bg-red-600 hover:bg-red-700 active:scale-[0.99] text-white font-semibold text-sm inline-flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer transition-all"
+                      >
+                        <StopCircle className="w-4 h-4 shrink-0" />
+                        <span>Stop Rekaman ({formatDurationMMSS(recordingSeconds)})</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      data-testid="retur-upload-video-btn"
+                      disabled={isRecordingVideo}
+                      onClick={() => videoFileInputRef.current?.click()}
+                      className="min-h-[46px] px-4 py-2.5 rounded-xl bg-white dark:bg-neutral-900 hover:bg-neutral-100 dark:hover:bg-neutral-800 border border-neutral-300 dark:border-neutral-700 text-neutral-800 dark:text-neutral-100 font-semibold text-xs sm:text-sm inline-flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer disabled:opacity-50"
+                    >
+                      <Upload className="w-4 h-4 shrink-0" />
+                      <span>Upload Video</span>
+                    </button>
+                  </>
+                )}
+
+                {captureStage === 'after_photos' && (
+                  <>
+                    <button
+                      type="button"
+                      data-testid="retur-snap-photo-btn"
+                      onClick={handleSnapPhoto}
+                      disabled={Boolean(cameraError)}
+                      className="flex-1 min-w-[160px] min-h-[46px] px-4 py-2.5 rounded-xl bg-orange-500 hover:bg-orange-600 active:scale-[0.99] disabled:opacity-45 text-white font-semibold text-sm inline-flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer transition-all"
+                    >
+                      <Camera className="w-4 h-4 shrink-0" />
+                      <span>Jepret Foto Setelah Unboxing</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="retur-upload-photo-btn"
+                      onClick={() => photoFileInputRef.current?.click()}
+                      className="min-h-[46px] px-4 py-2.5 rounded-xl bg-white dark:bg-neutral-900 hover:bg-neutral-100 dark:hover:bg-neutral-800 border border-neutral-300 dark:border-neutral-700 text-neutral-800 dark:text-neutral-100 font-semibold text-xs sm:text-sm inline-flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer"
+                    >
+                      <Upload className="w-4 h-4 shrink-0" />
+                      <span>Upload Foto</span>
+                    </button>
+                    {afterPhotos.length >= 1 && (
+                      <button
+                        type="button"
+                        data-testid="retur-reveal-summary-btn"
+                        onClick={() => {
+                          stopCaptureCamera();
+                          setCaptureStage('summary');
+                        }}
+                        className="w-full min-h-[48px] px-4 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-sm inline-flex items-center justify-center gap-2 shadow-sm cursor-pointer transition-all"
+                      >
+                        <CheckCircle2 className="w-4 h-4 shrink-0" />
+                        <span>Selesai &amp; Tampilkan Semua ({afterPhotos.length} Foto Akhir)</span>
+                      </button>
+                    )}
+                  </>
+                )}
+              </div>
             </div>
-          </div>
-        </div>
+          ) : (
+            /* TAHAP 4: SEMUA BUKTI MUNCUL BERSAMAAN SETELAH SEMUA TAHAP SELESAI */
+            <div
+              data-testid="retur-summary-panel"
+              className="space-y-4"
+            >
+              {/* Nomor Order & Nomor Resi */}
+              <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-2xl p-4">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label
+                      htmlFor="retur-order-input"
+                      className="block text-xs font-semibold text-neutral-600 dark:text-neutral-400 mb-1"
+                    >
+                      Nomor Order
+                    </label>
+                    <input
+                      id="retur-order-input"
+                      data-testid="retur-order-field"
+                      type="text"
+                      value={activeNomorOrder}
+                      onChange={(e) => setActiveNomorOrder(e.target.value)}
+                      placeholder="Opsional jika sudah ada resi"
+                      className="w-full h-10 px-3 rounded-xl bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 text-sm font-mono text-neutral-900 dark:text-white focus:outline-none focus:border-orange-500"
+                    />
+                  </div>
+                  <div>
+                    <label
+                      htmlFor="retur-resi-input"
+                      className="block text-xs font-semibold text-neutral-600 dark:text-neutral-400 mb-1"
+                    >
+                      Nomor Resi
+                    </label>
+                    <input
+                      id="retur-resi-input"
+                      data-testid="retur-resi-field"
+                      type="text"
+                      value={activeNomorResi}
+                      onChange={(e) => setActiveNomorResi(e.target.value)}
+                      placeholder="Opsional jika sudah ada order"
+                      className="w-full h-10 px-3 rounded-xl bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 text-sm font-mono text-neutral-900 dark:text-white focus:outline-none focus:border-orange-500"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {/* Semua Bukti: Foto Awal, Video Unboxing, Foto Setelah Unboxing */}
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+                <div className="lg:col-span-7 space-y-4">
+                  {/* Foto Awal (3x) */}
+                  <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-2xl p-4 space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <h3 className="text-xs font-bold text-neutral-800 dark:text-neutral-200">
+                        Foto Awal ({beforePhotos.length})
+                      </h3>
+                      <button
+                        type="button"
+                        data-testid="retur-retake-initial-btn"
+                        onClick={() => {
+                          setCaptureStage('initial_photos');
+                          setCaptureMode('photo');
+                        }}
+                        className="text-xs font-semibold text-orange-600 dark:text-orange-400 hover:underline inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <Camera className="w-3.5 h-3.5" />
+                        <span>Tambah / Ulangi Foto Awal</span>
+                      </button>
+                    </div>
+                    {beforePhotos.length === 0 ? (
+                      <p className="text-xs text-neutral-500 dark:text-neutral-400">
+                        Belum ada foto awal.
+                      </p>
+                    ) : (
+                      <div
+                        data-testid="retur-before-photos-grid"
+                        className="grid grid-cols-3 gap-2.5"
+                      >
+                        {beforePhotos.map((photo, idx) => (
+                          <div
+                            key={photo.id}
+                            className="relative group aspect-square rounded-xl overflow-hidden bg-neutral-100 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700"
+                          >
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setLightboxImage({
+                                  urls: beforePhotos.map((p) => p.previewUrl),
+                                  index: idx,
+                                  title: `${activeNomorResi || activeNomorOrder} · Foto Awal`,
+                                })
+                              }
+                              aria-label={`Lihat foto awal ${idx + 1}`}
+                              className="w-full h-full cursor-pointer"
+                            >
+                              <img
+                                src={photo.previewUrl}
+                                alt={`Foto awal ${idx + 1}`}
+                                referrerPolicy="no-referrer"
+                                className="w-full h-full object-cover"
+                              />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveDraftPhoto(photo.id)}
+                              aria-label={`Hapus foto awal ${idx + 1}`}
+                              className="absolute top-1 right-1 w-7 h-7 rounded-full bg-black/70 hover:bg-red-600 text-white flex items-center justify-center cursor-pointer transition-colors"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Foto Setelah Unboxing */}
+                  <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-2xl p-4 space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <h3 className="text-xs font-bold text-neutral-800 dark:text-neutral-200">
+                        Foto Setelah Unboxing ({afterPhotos.length})
+                      </h3>
+                      <button
+                        type="button"
+                        data-testid="retur-add-after-photo-btn"
+                        onClick={() => {
+                          setCaptureStage('after_photos');
+                          setCaptureMode('photo');
+                        }}
+                        className="text-xs font-semibold text-orange-600 dark:text-orange-400 hover:underline inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        <span>Tambah Foto Akhir</span>
+                      </button>
+                    </div>
+                    {afterPhotos.length === 0 ? (
+                      <p className="text-xs text-neutral-500 dark:text-neutral-400">
+                        Belum ada foto setelah unboxing.
+                      </p>
+                    ) : (
+                      <div
+                        data-testid="retur-after-photos-grid"
+                        className="grid grid-cols-3 gap-2.5"
+                      >
+                        {afterPhotos.map((photo, idx) => (
+                          <div
+                            key={photo.id}
+                            className="relative group aspect-square rounded-xl overflow-hidden bg-neutral-100 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700"
+                          >
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setLightboxImage({
+                                  urls: afterPhotos.map((p) => p.previewUrl),
+                                  index: idx,
+                                  title: `${activeNomorResi || activeNomorOrder} · Foto Setelah Unboxing`,
+                                })
+                              }
+                              aria-label={`Lihat foto setelah unboxing ${idx + 1}`}
+                              className="w-full h-full cursor-pointer"
+                            >
+                              <img
+                                src={photo.previewUrl}
+                                alt={`Foto setelah unboxing ${idx + 1}`}
+                                referrerPolicy="no-referrer"
+                                className="w-full h-full object-cover"
+                              />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveDraftPhoto(photo.id)}
+                              aria-label={`Hapus foto setelah unboxing ${idx + 1}`}
+                              className="absolute top-1 right-1 w-7 h-7 rounded-full bg-black/70 hover:bg-red-600 text-white flex items-center justify-center cursor-pointer transition-colors"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Foto lama tanpa tag tahap (jika mengedit data lama) */}
+                  {legacyPhotos.length > 0 && (
+                    <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-2xl p-4 space-y-3">
+                      <h3 className="text-xs font-bold text-neutral-800 dark:text-neutral-200">
+                        Foto Tersimpan Lainnya ({legacyPhotos.length})
+                      </h3>
+                      <div
+                        data-testid="retur-draft-photos-grid"
+                        className="grid grid-cols-3 gap-2.5"
+                      >
+                        {legacyPhotos.map((photo, idx) => (
+                          <div
+                            key={photo.id}
+                            className="relative group aspect-square rounded-xl overflow-hidden bg-neutral-100 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700"
+                          >
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setLightboxImage({
+                                  urls: legacyPhotos.map((p) => p.previewUrl),
+                                  index: idx,
+                                  title: activeNomorResi || activeNomorOrder,
+                                })
+                              }
+                              aria-label={`Lihat foto retur ${idx + 1}`}
+                              className="w-full h-full cursor-pointer"
+                            >
+                              <img
+                                src={photo.previewUrl}
+                                alt={`Foto retur ${idx + 1}`}
+                                referrerPolicy="no-referrer"
+                                className="w-full h-full object-cover"
+                              />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveDraftPhoto(photo.id)}
+                              aria-label={`Hapus foto retur ${idx + 1}`}
+                              className="absolute top-1 right-1 w-7 h-7 rounded-full bg-black/70 hover:bg-red-600 text-white flex items-center justify-center cursor-pointer transition-colors"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* Kolom Kanan: Video Unboxing + Kondisi & Catatan + Simpan */}
+                <div className="lg:col-span-5 bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-2xl p-4 space-y-4">
+                  <div className="space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <h3 className="text-xs font-bold text-neutral-800 dark:text-neutral-200">
+                        Video Unboxing Retur
+                      </h3>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          data-testid="retur-retake-video-btn"
+                          onClick={() => {
+                            setCaptureStage('unboxing_video');
+                            setCaptureMode('video');
+                          }}
+                          className="text-xs font-semibold text-orange-600 dark:text-orange-400 hover:underline cursor-pointer"
+                        >
+                          {activeVideoPreview ? 'Rekam Ulang' : 'Rekam Video'}
+                        </button>
+                        {draftVideoUrl && (
+                          <button
+                            type="button"
+                            onClick={handleClearDraftVideo}
+                            className="text-xs font-semibold text-red-600 dark:text-red-400 hover:underline inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            <span>Hapus</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {activeVideoPreview ? (
+                      <div
+                        data-testid="retur-draft-video-preview"
+                        className="space-y-2"
+                      >
+                        {isDirectPlayableVideoUrl(activeVideoPreview) ? (
+                          <video
+                            src={activeVideoPreview}
+                            controls
+                            playsInline
+                            className="w-full max-h-52 rounded-xl bg-black border border-neutral-200 dark:border-neutral-700"
+                          />
+                        ) : (
+                          <a
+                            href={activeVideoPreview}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1.5 text-xs font-semibold text-orange-600 dark:text-orange-400 hover:underline"
+                          >
+                            <ExternalLink className="w-3.5 h-3.5" />
+                            <span>Buka video retur tersimpan</span>
+                          </a>
+                        )}
+                        <div className="text-[11px] text-neutral-500 dark:text-neutral-400 flex items-center justify-between gap-2">
+                          <span className="truncate font-mono">
+                            {draftVideoFileName || 'Video retur siap diunggah'}
+                          </span>
+                          {draftVideoDuration > 0 && (
+                            <span className="tabular-nums shrink-0">
+                              {formatDurationMMSS(draftVideoDuration)}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    ) : (
+                      <p className="text-xs text-neutral-500 dark:text-neutral-400 py-1">
+                        Belum ada video unboxing.
+                      </p>
+                    )}
+                  </div>
+
+                  {/* Kondisi & Catatan Retur */}
+                  <div className="pt-3 border-t border-neutral-200 dark:border-neutral-800 space-y-2.5">
+                    <span className="block text-xs font-bold text-neutral-800 dark:text-neutral-200">
+                      Kondisi Barang (Opsional)
+                    </span>
+                    <div className="flex flex-wrap gap-1.5">
+                      {RETUR_CONDITIONS.map((cond) => {
+                        const selected = activeKondisi === cond;
+                        return (
+                          <button
+                            key={cond}
+                            type="button"
+                            onClick={() =>
+                              setActiveKondisi((prev) => (prev === cond ? '' : cond))
+                            }
+                            className={`min-h-[34px] px-3 py-1 rounded-lg text-xs font-medium border transition-colors cursor-pointer whitespace-nowrap ${
+                              selected
+                                ? 'bg-orange-500 text-white border-orange-500'
+                                : 'bg-neutral-50 dark:bg-neutral-950 text-neutral-700 dark:text-neutral-300 border-neutral-200 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-neutral-800'
+                            }`}
+                          >
+                            {cond}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <textarea
+                      data-testid="retur-notes-input"
+                      value={activeCatatan}
+                      onChange={(e) => setActiveCatatan(e.target.value)}
+                      rows={2}
+                      placeholder="Catatan kondisi retur (mis. dus penyok, kurang 1 item, segel rusak)..."
+                      className="w-full px-3 py-2 rounded-xl bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 text-xs text-neutral-900 dark:text-white placeholder:text-neutral-400 focus:outline-none focus:border-orange-500 resize-none"
+                    />
+                  </div>
+
+                  {formError && (
+                    <div
+                      data-testid="retur-form-error"
+                      role="alert"
+                      className="px-3 py-2 rounded-xl bg-red-50 dark:bg-red-950/60 border border-red-200 dark:border-red-800/70 text-red-700 dark:text-red-300 text-xs font-medium flex items-start gap-2"
+                    >
+                      <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                      <span>{formError}</span>
+                    </div>
+                  )}
+
+                  {/* Tombol Simpan Utama */}
+                  <button
+                    type="button"
+                    data-testid="retur-save-btn"
+                    disabled={isSaving || isRecordingVideo}
+                    onClick={() => void handleSubmitRetur()}
+                    className="w-full min-h-[48px] px-4 py-3 rounded-xl bg-orange-500 hover:bg-orange-600 active:scale-[0.99] disabled:opacity-55 text-white font-bold text-sm inline-flex items-center justify-center gap-2 shadow-sm cursor-pointer transition-all"
+                  >
+                    {isSaving ? (
+                      <>
+                        <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                        <span>Menyimpan Bukti Retur...</span>
+                      </>
+                    ) : (
+                      <>
+                        <CheckCircle2 className="w-4 h-4 shrink-0" />
+                        <span>Simpan Bukti Retur</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
 
         {/* Lightbox Foto Zoom */}
         {lightboxImage && (
@@ -2042,8 +2339,8 @@ export const ReturView: React.FC<ReturViewProps> = ({
                 )}
               </div>
 
-              {/* Galeri Foto Retur */}
-              <div className="space-y-2">
+              {/* Galeri Foto Retur (dikelompokkan bila ada tahap before/after) */}
+              <div className="space-y-4">
                 <h4 className="text-xs font-bold text-neutral-800 dark:text-neutral-200">
                   Foto Bukti ({activeDetailRecord.photos?.length || 0})
                 </h4>
@@ -2052,56 +2349,77 @@ export const ReturView: React.FC<ReturViewProps> = ({
                     Belum ada foto tersimpan.
                   </p>
                 ) : (
-                  <div
-                    data-testid="retur-detail-photos-grid"
-                    className="grid grid-cols-2 sm:grid-cols-3 gap-2.5"
-                  >
-                    {activeDetailRecord.photos.map((ph, idx) => (
-                      <div
-                        key={ph.id}
-                        className="relative group aspect-square rounded-xl overflow-hidden bg-neutral-100 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700"
-                      >
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setLightboxImage({
-                              urls: activeDetailRecord.photos.map(
-                                (item) => item.localDataUrl || item.url
-                              ),
-                              index: idx,
-                              title:
-                                activeDetailRecord.nomorResi ||
-                                activeDetailRecord.nomorOrder,
-                            })
-                          }
-                          aria-label={`Perbesar foto ${idx + 1}`}
-                          className="w-full h-full cursor-pointer"
-                        >
-                          <img
-                            src={ph.localDataUrl || ph.url}
-                            alt={ph.fileName}
-                            referrerPolicy="no-referrer"
-                            className="w-full h-full object-cover"
-                          />
-                        </button>
-                        {onDeleteReturPhoto && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              void onDeleteReturPhoto(
-                                activeDetailRecord.id,
-                                ph.id
-                              )
-                            }
-                            aria-label={`Hapus foto ${idx + 1}`}
-                            className="absolute top-1.5 right-1.5 w-7 h-7 rounded-full bg-black/70 hover:bg-red-600 text-white flex items-center justify-center cursor-pointer opacity-90"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
+                  (() => {
+                    const beforeList = activeDetailRecord.photos.filter((p) => p.stage === 'before');
+                    const afterList = activeDetailRecord.photos.filter((p) => p.stage === 'after');
+                    const otherList = activeDetailRecord.photos.filter((p) => !p.stage);
+                    const renderPhotoGrid = (items: ReturPhotoItem[], groupLabel?: string) => (
+                      <div className="space-y-1.5">
+                        {groupLabel && (
+                          <div className="text-[11px] font-semibold text-neutral-500 dark:text-neutral-400">
+                            {groupLabel} ({items.length})
+                          </div>
                         )}
+                        <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+                          {items.map((ph, idx) => (
+                            <div
+                              key={ph.id}
+                              className="relative group aspect-square rounded-xl overflow-hidden bg-neutral-100 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700"
+                            >
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setLightboxImage({
+                                    urls: items.map((item) => item.localDataUrl || item.url),
+                                    index: idx,
+                                    title:
+                                      activeDetailRecord.nomorResi ||
+                                      activeDetailRecord.nomorOrder,
+                                  })
+                                }
+                                aria-label={`Perbesar foto ${idx + 1}`}
+                                className="w-full h-full cursor-pointer"
+                              >
+                                <img
+                                  src={ph.localDataUrl || ph.url}
+                                  alt={ph.fileName}
+                                  referrerPolicy="no-referrer"
+                                  className="w-full h-full object-cover"
+                                />
+                              </button>
+                              {onDeleteReturPhoto && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void onDeleteReturPhoto(
+                                      activeDetailRecord.id,
+                                      ph.id
+                                    )
+                                  }
+                                  aria-label={`Hapus foto ${idx + 1}`}
+                                  className="absolute top-1.5 right-1.5 w-7 h-7 rounded-full bg-black/70 hover:bg-red-600 text-white flex items-center justify-center cursor-pointer opacity-90"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                            </div>
+                          ))}
+                        </div>
                       </div>
-                    ))}
-                  </div>
+                    );
+
+                    return (
+                      <div data-testid="retur-detail-photos-grid" className="space-y-3">
+                        {beforeList.length > 0 && renderPhotoGrid(beforeList, 'Foto Awal')}
+                        {afterList.length > 0 && renderPhotoGrid(afterList, 'Foto Setelah Unboxing')}
+                        {otherList.length > 0 &&
+                          renderPhotoGrid(
+                            otherList,
+                            beforeList.length > 0 || afterList.length > 0 ? 'Foto Lainnya' : undefined
+                          )}
+                      </div>
+                    );
+                  })()
                 )}
               </div>
             </div>
