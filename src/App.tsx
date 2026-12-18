@@ -6,6 +6,8 @@ import {
   FileSpreadsheet,
   CloudUpload,
   Smartphone,
+  AlertTriangle,
+  X,
 } from 'lucide-react';
 import {
   AppSettings,
@@ -265,6 +267,12 @@ export function App() {
     useState<GoogleSheetConnectionInfo | null>(null);
   const [gasSchemaStatus, setGasSchemaStatus] =
     useState<GasSchemaStatus | null>(null);
+  const [gasSchemaWarningDismissed, setGasSchemaWarningDismissed] =
+    useState(false);
+  const [settingsSubPageReq, setSettingsSubPageReq] = useState<{
+    page: 'main' | 'gas_code';
+    key: number;
+  } | null>(null);
   const [sessionReauthPrompt, setSessionReauthPrompt] = useState<{
     visible: boolean;
     reason: string;
@@ -879,6 +887,16 @@ export function App() {
           typeof payload.googleSheet === 'object'
         ) {
           setGoogleSheetInfo(payload.googleSheet as GoogleSheetConnectionInfo);
+        }
+        if (
+          payload.gasSchemaStatus &&
+          typeof payload.gasSchemaStatus === 'object'
+        ) {
+          const incomingSchema = payload.gasSchemaStatus as GasSchemaStatus;
+          setGasSchemaStatus(incomingSchema);
+          if (incomingSchema.outdated) {
+            setGasSchemaWarningDismissed(false);
+          }
         }
         if (activePackerName) {
           const doneServer =
@@ -1738,6 +1756,16 @@ export function App() {
         );
         setOrderRows(enriched);
         saveOrderRows(enriched);
+      }
+      if (
+        ordersData.gasSchemaStatus &&
+        typeof ordersData.gasSchemaStatus === 'object'
+      ) {
+        const incomingSchema = ordersData.gasSchemaStatus as GasSchemaStatus;
+        setGasSchemaStatus(incomingSchema);
+        if (incomingSchema.outdated) {
+          setGasSchemaWarningDismissed(false);
+        }
       }
 
       setConnectionStatus('online');
@@ -2924,6 +2952,57 @@ export function App() {
               : 'overflow-y-auto px-3 sm:px-5 lg:px-6 py-4 pb-[calc(4.75rem+env(safe-area-inset-bottom,0px))] lg:pb-8'
           }`}
         >
+          {isAdmin &&
+            gasSchemaStatus?.checked &&
+            gasSchemaStatus.outdated &&
+            !gasSchemaWarningDismissed &&
+            activeTab !== 'setup' &&
+            !isRecordingActive && (
+              <div
+                data-testid="admin-outdated-gas-alert"
+                className="mb-3 shrink-0 rounded-xl bg-amber-50 dark:bg-amber-950/60 border border-amber-400/70 dark:border-amber-500/50 px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 shadow-xs"
+              >
+                <div className="flex items-start gap-2.5 min-w-0">
+                  <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                  <div className="min-w-0 text-xs leading-snug text-amber-950 dark:text-amber-100">
+                    <span className="font-bold">
+                      Google Sheet masih memakai Apps Script versi lama
+                    </span>{' '}
+                    <span className="text-amber-800 dark:text-amber-200/90">
+                      — kolom Product, Ceklis Produk, tab Data Pickup &amp; Data
+                      Retur belum aktif. Salin kode baru lalu pilih Deploy ›
+                      Manage deployments › Edit › New version.
+                    </span>
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0 self-end sm:self-center">
+                  <button
+                    type="button"
+                    data-testid="admin-open-gas-code-btn"
+                    onClick={() => {
+                      setPreviousMainTab(activeTab);
+                      setSettingsSubPageReq({
+                        page: 'gas_code',
+                        key: Date.now(),
+                      });
+                      setActiveTab('setup');
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-[11px] font-bold whitespace-nowrap cursor-pointer"
+                  >
+                    Buka Kode Apps Script
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="Tutup peringatan"
+                    onClick={() => setGasSchemaWarningDismissed(true)}
+                    className="p-1.5 rounded-lg text-amber-700 dark:text-amber-300 hover:bg-amber-200/60 dark:hover:bg-amber-900/60 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
+
           {activeTab === 'scanner' && (
             <ScannerRecorderView
               activePackerName={activePackerName}
@@ -3036,6 +3115,7 @@ export function App() {
               onGoogleSheetInfoChange={setGoogleSheetInfo}
               gasSchemaStatus={gasSchemaStatus}
               onGasSchemaStatusChange={setGasSchemaStatus}
+              requestedSubPage={settingsSubPageReq}
             />
           )}
         </main>

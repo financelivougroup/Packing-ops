@@ -22,4 +22,14 @@ test('GOOGLE_APPS_SCRIPT_CODE exposes schema v9, 9-column Data Packing, Data Pic
   assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('action === "recordPickup"'));
   assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('action === "recordRetur"'));
   assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('function getOrCreateRootFolder(optRootFolderName)'));
+  assert.ok(
+    GOOGLE_APPS_SCRIPT_CODE.includes('function findLastNonEmptyHeaderColumnInGas(sheet, minScanCols)')
+  );
+  assert.ok(
+    GOOGLE_APPS_SCRIPT_CODE.includes(
+      'const nextColProd = findLastNonEmptyHeaderColumnInGas(sheetPacking, 9) + 1;'
+    )
+  );
+  assert.ok(GOOGLE_APPS_SCRIPT_CODE.includes('packingColumns: 9'));
 });
+

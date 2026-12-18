@@ -1,4 +1,4 @@
-import { GoogleGenAI, Type, ThinkingLevel } from '@google/genai';
+import { GoogleGenAI } from '@google/genai';
 import {
   evaluatePackingComparison,
   sanitizePackingItem,
@@ -6,7 +6,8 @@ import {
   type PackingVerificationResult,
 } from '../utils/packingVerification.ts';
 
-const GEMINI_VISION_MODEL = 'gemini-4-hydrogen';
+const GEMINI_VISION_MODEL = 'gemini-3.5-flash-lite';
+const GEMINI_REQUEST_TIMEOUT_MS = 16_000;
 
 let cachedClient: GoogleGenAI | null = null;
 let cachedApiKey = '';
@@ -59,6 +60,13 @@ function mapGeminiError(err: unknown): { statusCode: number; message: string } {
         'Batas pemakaian pemeriksaan AI sedang penuh. Tunggu beberapa detik lalu coba lagi.',
     };
   }
+  if (/timeout/i.test(rawMsg)) {
+    return {
+      statusCode: 504,
+      message:
+        'Pembacaan gambar AI terlalu lama (timeout). Dekatkan label/barang ke kamera lalu coba lagi.',
+    };
+  }
   return {
     statusCode: status >= 400 && status < 600 ? status : 502,
     message:
@@ -66,24 +74,55 @@ function mapGeminiError(err: unknown): { statusCode: number; message: string } {
   };
 }
 
+function withTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  timeoutMessage: string
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      const err = new Error(timeoutMessage);
+      (err as { statusCode?: number }).statusCode = 504;
+      reject(err);
+    }, timeoutMs);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
 async function generateWithRetry<T>(fn: () => Promise<T>): Promise<T> {
-  const delays = [0, 700, 1600];
+  const delays = [0, 500];
   let lastError: unknown = null;
   for (let attempt = 0; attempt < delays.length; attempt++) {
     if (delays[attempt] > 0) {
       await new Promise((r) => setTimeout(r, delays[attempt]));
     }
     try {
-      return await fn();
+      return await withTimeout(
+        fn(),
+        GEMINI_REQUEST_TIMEOUT_MS,
+        'Timeout membaca gambar label/barang.'
+      );
     } catch (err) {
       lastError = err;
       const msg = err instanceof Error ? err.message : String(err || '');
-      const status = (err as { status?: number; statusCode?: number })?.status ??
-        (err as { statusCode?: number })?.statusCode ?? 0;
+      const status =
+        (err as { status?: number; statusCode?: number })?.status ??
+        (err as { statusCode?: number })?.statusCode ??
+        0;
       const isTransient =
         status === 429 ||
         status === 503 ||
         status === 500 ||
+        status === 504 ||
         /RESOURCE_EXHAUSTED|UNAVAILABLE|overloaded|timeout/i.test(msg);
       if (!isTransient || attempt === delays.length - 1) {
         throw err;
@@ -91,6 +130,16 @@ async function generateWithRetry<T>(fn: () => Promise<T>): Promise<T> {
     }
   }
   throw lastError;
+}
+
+function parseJsonResponseText<T>(rawText: string | undefined): T {
+  const trimmed = String(rawText ?? '').trim();
+  if (!trimmed) return {} as T;
+  const unfenced = trimmed
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  return JSON.parse(unfenced || '{}') as T;
 }
 
 export interface ReadLabelResponse {
@@ -110,61 +159,63 @@ export async function readShippingLabelWithGemini(
   const ai = getGeminiClient();
 
   try {
-    const response = await generateWithRetry(() =>
-      ai.models.generateContent({
+    const interaction = await generateWithRetry(() =>
+      ai.interactions.create({
         model: GEMINI_VISION_MODEL,
-        contents: {
-          parts: [
-            {
-              inlineData: {
-                mimeType,
-                data: base64Data,
-              },
-            },
-            {
-              text:
-                'Bacalah label pengiriman e-commerce (Shopee, TikTok Shop, Tokopedia, Lazada, atau resi gudang) pada gambar ini secara teliti, termasuk teks kecil di tabel rincian produk di bagian bawah atau samping barcode. ' +
-                'Ekstrak seluruh item pesanan yang tercetak di bagian daftar produk/SKU/variasi pada label: ' +
-                '1) productName (nama produk singkat & jelas tanpa noise promosi berlebihan), ' +
-                '2) color (warna atau varian warna dalam Bahasa Indonesia, misalnya Hitam, Putih, Navy, Marun, Abu-abu, Krem; tulis "-" jika warna memang tidak tercantum), ' +
-                '3) qty (jumlah pcs berupa bilangan bulat, default 1 jika tidak tercetak angka berbeda). ' +
-                'Jika gambar bukan label pengiriman, terlalu buram sehingga huruf tidak terbaca, atau memang tidak ada daftar produk pada label, set labelReadable=false dan isi guidance singkat dalam Bahasa Indonesia.',
-            },
-          ],
+        system_instruction:
+          'Anda adalah sistem QC gudang e-commerce Indonesia yang cepat dan presisi untuk membaca label pengiriman (Shopee, TikTok Shop, Tokopedia, Lazada). ' +
+          'Jangan pernah mengarang produk yang tidak tercetak di label. Jawab hanya dengan JSON sesuai skema.',
+        input: [
+          {
+            type: 'image',
+            mime_type: mimeType,
+            data: base64Data,
+          },
+          {
+            type: 'text',
+            text:
+              'Bacalah label pengiriman e-commerce (Shopee, TikTok Shop, Tokopedia, Lazada, atau resi gudang) pada gambar ini secara teliti, termasuk teks kecil di tabel rincian produk di bagian bawah atau samping barcode. ' +
+              'Ekstrak seluruh item pesanan yang tercetak di bagian daftar produk/SKU/variasi pada label: ' +
+              '1) productName (nama produk singkat & jelas tanpa noise promosi berlebihan), ' +
+              '2) color (warna atau varian warna dalam Bahasa Indonesia, misalnya Hitam, Putih, Navy, Marun, Abu-abu, Krem; tulis "-" jika warna memang tidak tercantum), ' +
+              '3) qty (jumlah pcs berupa bilangan bulat, default 1 jika tidak tercetak angka berbeda). ' +
+              'Jika gambar bukan label pengiriman, terlalu buram sehingga huruf tidak terbaca, atau memang tidak ada daftar produk pada label, set labelReadable=false dan isi guidance singkat dalam Bahasa Indonesia.',
+          },
+        ],
+        generation_config: {
+          thinking_level: 'minimal',
         },
-        config: {
-          systemInstruction:
-            'Anda adalah sistem QC gudang e-commerce Indonesia yang presisi untuk membaca label pengiriman (Shopee, TikTok Shop, Tokopedia, Lazada). ' +
-            'Jangan pernah mengarang produk yang tidak tercetak di label. Jawab hanya dengan JSON sesuai skema.',
-          responseMimeType: 'application/json',
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          responseSchema: {
-            type: Type.OBJECT,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
             properties: {
               labelReadable: {
-                type: Type.BOOLEAN,
+                type: 'boolean',
                 description:
                   'True jika daftar produk pada label pengiriman dapat terbaca dengan cukup jelas.',
               },
               items: {
-                type: Type.ARRAY,
+                type: 'array',
                 items: {
-                  type: Type.OBJECT,
+                  type: 'object',
                   properties: {
                     productName: {
-                      type: Type.STRING,
+                      type: 'string',
                       description: 'Nama produk yang tertera pada label pengiriman.',
                     },
                     color: {
-                      type: Type.STRING,
-                      description: 'Warna produk pada label pengiriman (Bahasa Indonesia), atau "-" jika tidak tercantum.',
+                      type: 'string',
+                      description:
+                        'Warna produk pada label pengiriman (Bahasa Indonesia), atau "-" jika tidak tercantum.',
                     },
                     qty: {
-                      type: Type.INTEGER,
+                      type: 'integer',
                       description: 'Jumlah unit/pcs pada label pengiriman.',
                     },
                     notes: {
-                      type: Type.STRING,
+                      type: 'string',
                       description: 'Varian tambahan singkat seperti ukuran (opsional).',
                     },
                   },
@@ -172,21 +223,23 @@ export async function readShippingLabelWithGemini(
                 },
               },
               guidance: {
-                type: Type.STRING,
-                description: 'Saran singkat maksimal 1 kalimat dalam Bahasa Indonesia jika label belum jelas.',
+                type: 'string',
+                description:
+                  'Saran singkat maksimal 1 kalimat dalam Bahasa Indonesia jika label belum jelas.',
               },
             },
             required: ['labelReadable', 'items', 'guidance'],
           },
         },
+        store: false,
       })
     );
 
-    const parsed = JSON.parse((response.text ?? '{}').trim()) as {
+    const parsed = parseJsonResponseText<{
       labelReadable?: boolean;
       items?: Array<Partial<PackingItemSpec>>;
       guidance?: string;
-    };
+    }>(interaction.output_text);
 
     const items = Array.isArray(parsed.items)
       ? parsed.items
@@ -231,36 +284,36 @@ export async function verifyPackedItemsWithGemini(params: {
         .filter((i): i is PackingItemSpec => i !== null)
     : [];
 
-  const parts: Array<
-    | { inlineData: { mimeType: string; data: string } }
-    | { text: string }
-  > = [];
+  type InteractionInputContent =
+    | { type: 'image'; mime_type: string; data: string }
+    | { type: 'text'; text: string };
+
+  const inputBlocks: InteractionInputContent[] = [];
 
   if (params.labelImage) {
-    parts.push({
+    inputBlocks.push({
+      type: 'text',
       text: 'GAMBAR 1 — LABEL PENGIRIMAN (acuan pesanan yang harus dipacking):',
     });
-    parts.push({
-      inlineData: {
-        mimeType: params.labelImage.mimeType,
-        data: params.labelImage.base64Data,
-      },
+    inputBlocks.push({
+      type: 'image',
+      mime_type: params.labelImage.mimeType,
+      data: params.labelImage.base64Data,
     });
-    parts.push({
+    inputBlocks.push({
+      type: 'text',
       text: 'GAMBAR 2 — BARANG FISIK YANG SEDANG DIPACKING:',
     });
-    parts.push({
-      inlineData: {
-        mimeType: params.itemsImage.mimeType,
-        data: params.itemsImage.base64Data,
-      },
+    inputBlocks.push({
+      type: 'image',
+      mime_type: params.itemsImage.mimeType,
+      data: params.itemsImage.base64Data,
     });
   } else {
-    parts.push({
-      inlineData: {
-        mimeType: params.itemsImage.mimeType,
-        data: params.itemsImage.base64Data,
-      },
+    inputBlocks.push({
+      type: 'image',
+      mime_type: params.itemsImage.mimeType,
+      data: params.itemsImage.base64Data,
     });
   }
 
@@ -278,67 +331,70 @@ export async function verifyPackedItemsWithGemini(params: {
         'Cocokkan 3 hal secara ketat: Nama/Jenis Produk, Warna, dan Jumlah (Pcs). ' +
         'Jika label atau barang tidak terlihat jelas/tertutup penuh, set isUnclear=true dan beri guidance singkat dalam Bahasa Indonesia.';
 
-  parts.push({ text: labelContextInstruction });
+  inputBlocks.push({ type: 'text', text: labelContextInstruction });
 
   try {
-    const response = await generateWithRetry(() =>
-      ai.models.generateContent({
+    const interaction = await generateWithRetry(() =>
+      ai.interactions.create({
         model: GEMINI_VISION_MODEL,
-        contents: { parts },
-        config: {
-          systemInstruction:
-            'Anda adalah inspektor QC gudang e-commerce yang sangat teliti mencegah salah kirim barang (wrong item, wrong color, wrong qty). ' +
-            'Utamakan keamanan: jika warna berbeda, produk berbeda, atau jumlah pcs kurang/lebih, WAJIB laporkan perbedaan secara jujur dan jelas. ' +
-            'Jika barang fisik sesuai dengan label, gunakan nama produk dan warna yang konsisten agar sistem dapat mencocokkannya dengan akurat. ' +
-            'Jawab HANYA dalam JSON sesuai skema.',
-          responseMimeType: 'application/json',
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          responseSchema: {
-            type: Type.OBJECT,
+        system_instruction:
+          'Anda adalah inspektor QC gudang e-commerce yang sangat teliti mencegah salah kirim barang (wrong item, wrong color, wrong qty). ' +
+          'Utamakan keamanan: jika warna berbeda, produk berbeda, atau jumlah pcs kurang/lebih, WAJIB laporkan perbedaan secara jujur dan jelas. ' +
+          'Jika barang fisik sesuai dengan label, gunakan nama produk dan warna yang konsisten agar sistem dapat mencocokkannya dengan akurat. ' +
+          'Jawab HANYA dalam JSON sesuai skema.',
+        input: inputBlocks,
+        generation_config: {
+          thinking_level: 'minimal',
+        },
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
             properties: {
               isUnclear: {
-                type: Type.BOOLEAN,
+                type: 'boolean',
                 description:
                   'True jika gambar terlalu buram, gelap, atau barang/label belum terlihat sehingga tidak bisa diverifikasi.',
               },
               labelItems: {
-                type: Type.ARRAY,
+                type: 'array',
                 items: {
-                  type: Type.OBJECT,
+                  type: 'object',
                   properties: {
-                    productName: { type: Type.STRING },
-                    color: { type: Type.STRING },
-                    qty: { type: Type.INTEGER },
+                    productName: { type: 'string' },
+                    color: { type: 'string' },
+                    qty: { type: 'integer' },
                   },
                   required: ['productName', 'color', 'qty'],
                 },
               },
               detectedItems: {
-                type: Type.ARRAY,
+                type: 'array',
                 items: {
-                  type: Type.OBJECT,
+                  type: 'object',
                   properties: {
-                    productName: { type: Type.STRING },
-                    color: { type: Type.STRING },
-                    qty: { type: Type.INTEGER },
+                    productName: { type: 'string' },
+                    color: { type: 'string' },
+                    qty: { type: 'integer' },
                   },
                   required: ['productName', 'color', 'qty'],
                 },
               },
               productMismatch: {
-                type: Type.BOOLEAN,
+                type: 'boolean',
                 description: 'True jika jenis/nama produk fisik berbeda dari label.',
               },
               colorMismatch: {
-                type: Type.BOOLEAN,
+                type: 'boolean',
                 description: 'True jika warna barang fisik berbeda dari label.',
               },
               qtyMismatch: {
-                type: Type.BOOLEAN,
+                type: 'boolean',
                 description: 'True jika jumlah pcs barang fisik berbeda dari label.',
               },
               guidance: {
-                type: Type.STRING,
+                type: 'string',
                 description: 'Penjelasan/saran singkat 1 kalimat dalam Bahasa Indonesia.',
               },
             },
@@ -353,10 +409,11 @@ export async function verifyPackedItemsWithGemini(params: {
             ],
           },
         },
+        store: false,
       })
     );
 
-    const parsed = JSON.parse((response.text ?? '{}').trim()) as {
+    const parsed = parseJsonResponseText<{
       isUnclear?: boolean;
       labelItems?: Array<Partial<PackingItemSpec>>;
       detectedItems?: Array<Partial<PackingItemSpec>>;
@@ -364,7 +421,7 @@ export async function verifyPackedItemsWithGemini(params: {
       colorMismatch?: boolean;
       qtyMismatch?: boolean;
       guidance?: string;
-    };
+    }>(interaction.output_text);
 
     const effectiveLabelItems =
       knownLabelItems.length > 0

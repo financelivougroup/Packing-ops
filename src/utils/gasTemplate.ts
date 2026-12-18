@@ -554,6 +554,7 @@ function doPost(e) {
     return jsonResponse({
       status: "ok",
       schemaVersion: GAS_SCHEMA_VERSION,
+      packingColumns: 9,
       fileId: fileId,
       fileUrl: fileUrl,
       folderPath: "/" + rootFolder.getName() + "/" + dateFolderName + "/" + orderFolderName + "/",
@@ -620,6 +621,18 @@ function validateSessionToken(token, requireAdmin) {
   };
 }
 
+function findLastNonEmptyHeaderColumnInGas(sheet, minScanCols) {
+  var maxScan = Math.max(minScanCols || 1, sheet.getLastColumn(), 1);
+  var headerRow = sheet.getRange(1, 1, 1, maxScan).getDisplayValues()[0];
+  var lastNonEmpty = 0;
+  for (var i = 0; i < headerRow.length; i++) {
+    if (String(headerRow[i] || "").trim() !== "") {
+      lastNonEmpty = i + 1;
+    }
+  }
+  return lastNonEmpty;
+}
+
 /**
  * PENGATURAN ZONA WAKTU ASIA/JAKARTA (WIB) DAN STRUKTUR BAKU 8 TAB SHEET
  * (Termasuk Data Packing 9 Kolom, Data Pickup 9 Kolom, Data Retur 11 Kolom, Pola Nomor 6 Kolom)
@@ -656,7 +669,7 @@ function ensureSheetsExist(ss) {
       .setFontColor("#ffffff");
     sheetPacking.setFrozenRows(1);
   } else {
-    // Jika Sheet sudah punya data lama (6 atau 7 kolom), sisipkan kolom yang belum ada secara otomatis
+    // Jika Sheet sudah punya data lama (6 atau 7 kolom), sisipkan kolom yang belum ada secara otomatis tepat setelah header terisi terakhir
     let firstRow = sheetPacking.getRange(1, 1, 1, Math.max(9, sheetPacking.getLastColumn())).getValues()[0];
     let colTanggal = findColumnIndexByHeader(firstRow, ["tanggal packing", "tgl packing", "tanggal"]);
     let colJam = findColumnIndexByHeader(firstRow, ["jam packing", "waktu packing", "jam"]);
@@ -673,7 +686,7 @@ function ensureSheetsExist(ss) {
     }
     const colPerangkat = findColumnIndexByHeader(firstRow, ["perangkat", "nama perangkat", "device"]);
     if (colPerangkat === -1) {
-      const nextCol = sheetPacking.getLastColumn() + 1;
+      const nextCol = findLastNonEmptyHeaderColumnInGas(sheetPacking, 9) + 1;
       sheetPacking.getRange(1, nextCol).setValue("Perangkat")
         .setFontWeight("bold")
         .setBackground("#0f172a")
@@ -682,7 +695,7 @@ function ensureSheetsExist(ss) {
     }
     const colProductInit = findColumnIndexByHeader(firstRow, ["product", "produk", "nama produk"]);
     if (colProductInit === -1) {
-      const nextColProd = sheetPacking.getLastColumn() + 1;
+      const nextColProd = findLastNonEmptyHeaderColumnInGas(sheetPacking, 9) + 1;
       sheetPacking.getRange(1, nextColProd).setValue("Product")
         .setFontWeight("bold")
         .setBackground("#0f172a")
@@ -691,12 +704,17 @@ function ensureSheetsExist(ss) {
     }
     const colCeklisInit = findColumnIndexByHeader(firstRow, ["ceklis produk", "ceklis", "checklist"]);
     if (colCeklisInit === -1) {
-      const nextColCeklis = sheetPacking.getLastColumn() + 1;
+      const nextColCeklis = findLastNonEmptyHeaderColumnInGas(sheetPacking, 9) + 1;
       sheetPacking.getRange(1, nextColCeklis).setValue("Ceklis Produk")
         .setFontWeight("bold")
         .setBackground("#0f172a")
         .setFontColor("#ffffff");
     }
+    const lastActiveHeaderCol = Math.max(9, findLastNonEmptyHeaderColumnInGas(sheetPacking, 9));
+    sheetPacking.getRange(1, 1, 1, lastActiveHeaderCol)
+      .setFontWeight("bold")
+      .setBackground("#0f172a")
+      .setFontColor("#ffffff");
     sheetPacking.setFrozenRows(1);
   }
   setupDataPackingFormatting(sheetPacking);
@@ -863,16 +881,17 @@ function ensureSheetsExist(ss) {
     sheetPickup.setFrozenRows(1);
     sheetPickup.getRange("A:B").setNumberFormat("@");
   } else {
-    const existingPickupHeaders = sheetPickup.getRange(1, 1, 1, Math.max(1, sheetPickup.getLastColumn())).getValues()[0];
+    let existingPickupHeaders = sheetPickup.getRange(1, 1, 1, Math.max(9, sheetPickup.getLastColumn())).getValues()[0];
     for (let hi = 0; hi < headersPickup.length; hi++) {
       const label = headersPickup[hi];
       const aliases = label === "Link Bukti Pickup" ? ["link bukti pickup", "link video", "bukti pickup"] : [label.toLowerCase()];
       if (findColumnIndexByHeader(existingPickupHeaders, aliases) === -1) {
-        const nextCol = sheetPickup.getLastColumn() + 1;
+        const nextCol = findLastNonEmptyHeaderColumnInGas(sheetPickup, 9) + 1;
         sheetPickup.getRange(1, nextCol).setValue(label)
           .setFontWeight("bold")
           .setBackground("#0f172a")
           .setFontColor("#ffffff");
+        existingPickupHeaders = sheetPickup.getRange(1, 1, 1, Math.max(9, sheetPickup.getLastColumn())).getValues()[0];
       }
     }
     sheetPickup.setFrozenRows(1);
@@ -903,15 +922,16 @@ function ensureSheetsExist(ss) {
     sheetRetur.setFrozenRows(1);
     sheetRetur.getRange("A:B").setNumberFormat("@");
   } else {
-    const existingReturHeaders = sheetRetur.getRange(1, 1, 1, Math.max(1, sheetRetur.getLastColumn())).getValues()[0];
+    let existingReturHeaders = sheetRetur.getRange(1, 1, 1, Math.max(11, sheetRetur.getLastColumn())).getValues()[0];
     for (let ri = 0; ri < headersRetur.length; ri++) {
       const rLabel = headersRetur[ri];
       if (findColumnIndexByHeader(existingReturHeaders, [rLabel.toLowerCase()]) === -1) {
-        const nextRCol = sheetRetur.getLastColumn() + 1;
+        const nextRCol = findLastNonEmptyHeaderColumnInGas(sheetRetur, 11) + 1;
         sheetRetur.getRange(1, nextRCol).setValue(rLabel)
           .setFontWeight("bold")
           .setBackground("#0f172a")
           .setFontColor("#ffffff");
+        existingReturHeaders = sheetRetur.getRange(1, 1, 1, Math.max(11, sheetRetur.getLastColumn())).getValues()[0];
       }
     }
     sheetRetur.setFrozenRows(1);
@@ -2357,17 +2377,17 @@ function writeToDataPackingSheet(ss, meta, fileUrl) {
     var colLink = findColumnIndexByHeader(headers, ["link video", "video", "link drive"]);
     var colPerangkat = findColumnIndexByHeader(headers, ["perangkat", "nama perangkat", "device"]);
     if (colPerangkat === -1) {
-      colPerangkat = sheetPacking.getLastColumn() + 1;
-      sheetPacking.getRange(1, colPerangkat).setValue("Perangkat");
+      colPerangkat = findLastNonEmptyHeaderColumnInGas(sheetPacking, 9) + 1;
+      sheetPacking.getRange(1, colPerangkat).setValue("Perangkat").setFontWeight("bold").setBackground("#0f172a").setFontColor("#ffffff");
     }
     var colProduct = findColumnIndexByHeader(headers, ["product", "produk", "nama produk"]);
     if (colProduct === -1) {
-      colProduct = sheetPacking.getLastColumn() + 1;
+      colProduct = findLastNonEmptyHeaderColumnInGas(sheetPacking, 9) + 1;
       sheetPacking.getRange(1, colProduct).setValue("Product").setFontWeight("bold").setBackground("#0f172a").setFontColor("#ffffff");
     }
     var colCeklis = findColumnIndexByHeader(headers, ["ceklis produk", "ceklis", "checklist"]);
     if (colCeklis === -1) {
-      colCeklis = sheetPacking.getLastColumn() + 1;
+      colCeklis = findLastNonEmptyHeaderColumnInGas(sheetPacking, 9) + 1;
       sheetPacking.getRange(1, colCeklis).setValue("Ceklis Produk").setFontWeight("bold").setBackground("#0f172a").setFontColor("#ffffff");
     }
 

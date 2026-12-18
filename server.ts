@@ -805,13 +805,24 @@ async function googleSheetsFetch(
 
 let serverGasSchemaStatus: GasSchemaStatus = createInitialGasSchemaStatus();
 
+function getPublicGasSchemaStatus(): GasSchemaStatus | null {
+  return getServerGasScriptUrl() ? serverGasSchemaStatus : null;
+}
+
 function recordGasSchemaFromResponse(data: unknown): GasSchemaStatus {
   const checked = evaluateGasSchemaCompatibility(
     data,
     formatWibDateTimeShort(new Date())
   );
   if (checked.checked) {
+    const changed =
+      !serverGasSchemaStatus.checked ||
+      serverGasSchemaStatus.outdated !== checked.outdated ||
+      serverGasSchemaStatus.remoteVersion !== checked.remoteVersion;
     serverGasSchemaStatus = checked;
+    if (changed && realtimeSseClients.size > 0) {
+      broadcastRealtimeSync('gas_schema_status');
+    }
   }
   return checked;
 }
@@ -874,7 +885,7 @@ async function ensurePackBuktiSheetTabs(
       addSheet: {
         properties: {
           title: tabTitle,
-          gridProperties: { columnCount: minCols },
+          gridProperties: { columnCount: minCols, frozenRowCount: 1 },
         },
       },
     });
@@ -888,9 +899,32 @@ async function ensurePackBuktiSheetTabs(
         updateSheetProperties: {
           properties: {
             sheetId: info.sheetId,
-            gridProperties: { columnCount: requiredCols },
+            gridProperties: { columnCount: requiredCols, frozenRowCount: 1 },
           },
-          fields: 'gridProperties.columnCount',
+          fields: 'gridProperties(columnCount,frozenRowCount)',
+        },
+      });
+    }
+    if (info && requiredCols > 0 && (tabTitle === SHEET_TABS.DATA_PACKING || info.columnCount < requiredCols)) {
+      batchRequests.push({
+        repeatCell: {
+          range: {
+            sheetId: info.sheetId,
+            startRowIndex: 0,
+            endRowIndex: 1,
+            startColumnIndex: 0,
+            endColumnIndex: requiredCols,
+          },
+          cell: {
+            userEnteredFormat: {
+              backgroundColor: { red: 0.059, green: 0.09, blue: 0.165 },
+              textFormat: {
+                foregroundColor: { red: 1, green: 1, blue: 1 },
+                bold: true,
+              },
+            },
+          },
+          fields: 'userEnteredFormat(backgroundColor,textFormat)',
         },
       });
     }
@@ -917,6 +951,47 @@ async function ensurePackBuktiSheetTabs(
         new Error(`Gagal memperbarui struktur tab PackBukti di Google Sheet (${addRes.status}).`),
         { statusCode: addRes.status }
       );
+    }
+    const addJson = (await addRes.json().catch(() => null)) as {
+      replies?: Array<{ addSheet?: { properties?: { sheetId?: number; title?: string } } }>;
+    } | null;
+    const styleNewTabsRequests: Array<Record<string, unknown>> = [];
+    for (const rep of addJson?.replies || []) {
+      const addedProps = rep.addSheet?.properties;
+      if (addedProps && typeof addedProps.sheetId === 'number' && addedProps.title) {
+        const reqCols = SHEET_HEADERS[addedProps.title]?.length || 9;
+        styleNewTabsRequests.push({
+          repeatCell: {
+            range: {
+              sheetId: addedProps.sheetId,
+              startRowIndex: 0,
+              endRowIndex: 1,
+              startColumnIndex: 0,
+              endColumnIndex: reqCols,
+            },
+            cell: {
+              userEnteredFormat: {
+                backgroundColor: { red: 0.059, green: 0.09, blue: 0.165 },
+                textFormat: {
+                  foregroundColor: { red: 1, green: 1, blue: 1 },
+                  bold: true,
+                },
+              },
+            },
+            fields: 'userEnteredFormat(backgroundColor,textFormat)',
+          },
+        });
+      }
+    }
+    if (styleNewTabsRequests.length > 0) {
+      await googleSheetsFetch(
+        `spreadsheets/${encodeURIComponent(spreadsheetId)}:batchUpdate`,
+        accessToken,
+        {
+          method: 'POST',
+          body: JSON.stringify({ requests: styleNewTabsRequests }),
+        }
+      ).catch(() => {});
     }
     for (const t of missingTabs) {
       existingTabs.add(t);
@@ -1490,6 +1565,7 @@ function buildRealtimeSnapshotForSession(
       serverOnboardingCompleted[session.nama.trim().toLowerCase()]
     ),
     googleSheet: getPublicGoogleSheetConfig(),
+    gasSchemaStatus: getPublicGasSchemaStatus(),
   };
 }
 
@@ -1876,7 +1952,7 @@ async function startServer() {
       hasExternalGas: Boolean(externalUrl),
       scriptUrl: externalUrl || '/api/gas-webapp',
       expectedGasSchemaVersion: EXPECTED_GAS_SCHEMA_VERSION,
-      gasSchemaStatus: externalUrl ? serverGasSchemaStatus : null,
+      gasSchemaStatus: getPublicGasSchemaStatus(),
     });
   });
 
@@ -3646,6 +3722,7 @@ async function startServer() {
             role: auth.session.peran,
             orders: visibleOrders,
             total: visibleOrders.length,
+            gasSchemaStatus: getPublicGasSchemaStatus(),
             patterns: cleanPatterns,
             devices:
               Array.isArray(parsed.data.devices) && parsed.data.devices.length > 0
@@ -3668,6 +3745,7 @@ async function startServer() {
       role: auth.session.peran,
       orders: visibleOrders,
       total: visibleOrders.length,
+      gasSchemaStatus: getPublicGasSchemaStatus(),
       patterns: serverPolaNomorRows,
       devices: serverDaftarPerangkat,
     });

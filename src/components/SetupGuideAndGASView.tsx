@@ -93,6 +93,7 @@ interface SetupGuideAndGASViewProps {
   onGoogleSheetInfoChange?: (info: GoogleSheetConnectionInfo) => void;
   gasSchemaStatus?: GasSchemaStatus | null;
   onGasSchemaStatusChange?: (status: GasSchemaStatus) => void;
+  requestedSubPage?: { page: SettingsSubPage; key: number } | null;
 }
 // [AKHIR BAGIAN YANG DIGANTI DI SetupGuideAndGASView.tsx: Props Foto Profil & Tombol Kembali "‹"]
 
@@ -222,6 +223,7 @@ export const SetupGuideAndGASView: React.FC<SetupGuideAndGASViewProps> = ({
   onGoogleSheetInfoChange,
   gasSchemaStatus = null,
   onGasSchemaStatusChange,
+  requestedSubPage = null,
 }) => {
   const configuredUrl = getConfiguredScriptUrl();
   const [localSheetInfo, setLocalSheetInfo] =
@@ -261,6 +263,12 @@ export const SetupGuideAndGASView: React.FC<SetupGuideAndGASViewProps> = ({
 
   const [subPage, setSubPage] = useState<SettingsSubPage>('main');
   const [activeSheet, setActiveSheet] = useState<ActivePickerSheet>(null);
+
+  useEffect(() => {
+    if (requestedSubPage?.page) {
+      setSubPage(requestedSubPage.page);
+    }
+  }, [requestedSubPage]);
 
   // State sementara untuk editor sheet (angka / teks)
   const [tempDuration, setTempDuration] = useState<number>(
